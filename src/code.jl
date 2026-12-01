@@ -35,8 +35,10 @@ import SymbolicUtils: @matchable, BasicSymbolic, Sym, Term, iscall, operation, a
                       symtype, vartype, add_worker, search_variables!, @union_split_smallvec,
                       ArrayMaker, TypeT, ShapeT, SymReal, SafeReal, TreeReal, _unreachable, unwrap,
                       AddMulVariant, _isone, Fill, IRStructure, populate_ir!, FnType,
-                      ifelse_branching
+                      ifelse_branching, IRReplacementRecords, IR_REPLACEMENT_LOG,
+                      begin_ir_replacements, take_replacements!
 using Moshi.Match: @match
+import ScopedValues: with
 import TaskLocalValues: TaskLocalValue
 import Graphs
 
@@ -2162,10 +2164,12 @@ corresponding methods need to accept it.
 
 On an `IRStructure`, the detector is `detector(ir, expr)` and the transformer is
 `transformer(ir, expr, match_data) -> (new_ir, new_expr)`. Every node of the returned
-`new_expr` that the transformer replaced with [`SymbolicUtils.replace_node!`](@ref) is mapped
-to its replacement. The search goes through arrays (keeping triangular, transposed, viewed and
-sparse wrappers), tuples, named tuples, `MakeTuple`s and the arguments of terms that are not in
-`new_ir`; a symbolic function in operation position is not searched.
+`new_expr` that the transformer replaced with [`SymbolicUtils.replace_node!`](@ref) during
+this invocation on the returned IR or a copy it came from is mapped to its replacement.
+The search goes through arrays (keeping triangular, transposed, viewed and sparse wrappers),
+tuples, named tuples, `MakeTuple`s and the arguments of terms that are not in `new_ir`;
+a symbolic function in operation position is not searched. To select a specific node in
+the returned IR, return `(new_ir, IRRoot(idx))`.
 """
 struct OptimizationRule{D, T, O}
     name::String
@@ -2284,46 +2288,59 @@ end
 
 apply_optimization_rules(ir::IRStructure, expr::Any, ::Nothing) = ir, expr
 
-function remap_root(new_ir::IRStructure, expr)
-    isempty(new_ir.replaced) && return expr
-    return remap_root(new_ir, expr, IdDict{Any, Any}())
+"""
+    IRRoot(idx)
+
+Select the expression at index `idx` in the IR returned by an [`OptimizationRule`](@ref)
+transformer. Return `(new_ir, IRRoot(idx))` to bypass automatic replacement of this root
+for the current transformer invocation.
+"""
+struct IRRoot
+    idx::Int
 end
-function remap_root(new_ir::IRStructure, expr::Union{AbstractArray, Tuple, NamedTuple}, cache)
+
+function remap_root(new_ir::IRStructure, expr, records::IRReplacementRecords)
+    expr isa IRRoot && return new_ir[expr.idx]
+    replacements = get(records, new_ir.symbols, nothing)
+    (replacements === nothing || isempty(replacements)) && return expr
+    return remap_root(new_ir, replacements, expr, IdDict{Any, Any}())
+end
+function remap_root(new_ir::IRStructure, replacements, expr::Union{AbstractArray, Tuple, NamedTuple}, cache)
     if expr isa AbstractArray && parent(expr) !== expr && hasfield(typeof(expr), :parent)
         p = parent(expr)
-        new_p = remap_root(new_ir, p, cache)
+        new_p = remap_root(new_ir, replacements, p, cache)
         return new_p === p ? expr : @set expr.parent = new_p
     end
-    new_expr = map(e -> remap_root(new_ir, e, cache), expr)
+    new_expr = map(e -> remap_root(new_ir, replacements, e, cache), expr)
     return all(((n, e),) -> n === e, zip(new_expr, expr)) ? expr : new_expr
 end
 for T in (UpperTriangular, LinearAlgebra.LowerTriangular)
-    @eval function remap_root(new_ir::IRStructure, expr::$T, cache)
+    @eval function remap_root(new_ir::IRStructure, replacements, expr::$T, cache)
         data = parent(expr)
-        new_data = remap_root(new_ir, data, cache)
+        new_data = remap_root(new_ir, replacements, data, cache)
         return new_data === data ? expr : $T(new_data)
     end
 end
-function remap_root(new_ir::IRStructure, expr::SparseMatrixCSC, cache)
+function remap_root(new_ir::IRStructure, replacements, expr::SparseMatrixCSC, cache)
     I, J, V = findnz(expr)
-    new_V = remap_root(new_ir, V, cache)
+    new_V = remap_root(new_ir, replacements, V, cache)
     return new_V === V ? expr : sparse(I, J, new_V, size(expr)...)
 end
-function remap_root(new_ir::IRStructure, expr::SparseVector, cache)
+function remap_root(new_ir::IRStructure, replacements, expr::SparseVector, cache)
     I, V = findnz(expr)
-    new_V = remap_root(new_ir, V, cache)
+    new_V = remap_root(new_ir, replacements, V, cache)
     return new_V === V ? expr : SparseArrays.sparsevec(I, new_V, length(expr))
 end
-remap_root(new_ir::IRStructure, expr::MakeTuple, cache) = MakeTuple(remap_root(new_ir, expr.elems, cache))
-remap_root(new_ir::IRStructure, expr, cache) = expr
-function remap_root(new_ir::IRStructure, expr::BasicSymbolic, cache)
+remap_root(new_ir::IRStructure, replacements, expr::MakeTuple, cache) = MakeTuple(remap_root(new_ir, replacements, expr.elems, cache))
+remap_root(new_ir::IRStructure, replacements, expr, cache) = expr
+function remap_root(new_ir::IRStructure, replacements, expr::BasicSymbolic, cache)
     return get!(cache, expr) do
-        idx = get(new_ir.replaced, expr, 0)
+        idx = get(replacements, expr, 0)
         iszero(idx) || return new_ir[idx]
         haskey(new_ir, expr) && return expr
         iscall(expr) || return expr
         args = arguments(expr)
-        new_args = map(a -> remap_root(new_ir, a, cache), args)
+        new_args = map(a -> remap_root(new_ir, replacements, a, cache), args)
         all(k -> new_args[k] === args[k], eachindex(args)) && return expr
         return maketerm(typeof(expr), operation(expr), new_args, SymbolicUtils.metadata(expr))
     end
@@ -2332,9 +2349,16 @@ end
 function apply_optimization_rule(ir::IRStructure, expr, rules)
     match_data = run_detector(rules, ir, expr)
     if match_data !== nothing
-        empty!(ir.replaced)
-        new_ir, new_expr = run_transformer(rules, ir, expr, match_data)
-        return new_ir, remap_root(new_ir, new_expr)
+        log = begin_ir_replacements(ir)
+        local records
+        new_ir, new_expr = try
+            with(IR_REPLACEMENT_LOG => log) do
+                run_transformer(rules, ir, expr, match_data)
+            end
+        finally
+            records = take_replacements!(log)
+        end
+        return new_ir, remap_root(new_ir, new_expr, records)
     end
 
     return ir, expr
@@ -2354,6 +2378,7 @@ end
 
 @public LazyState, create_array, cse_inside_expr, fast_toexpr, function_to_expr, get_rewrites
 @public supports_with_allocator, with_allocator, with_options
+@public IRRoot
 # Extension points for the IR/`CodegenState` codegen path (parallel to `function_to_expr`).
 @public CodegenState, codegen!, codegen_function!
 # Helpers that the `codegen_function!` implementer contract documents and requires.
