@@ -56,6 +56,8 @@ end
     end
     rational_expr = ((m // 3) + x) / (y - 2)
     @test evaluate(SymbolicUtils.canon_sign(rational_expr), exact_values) == (big(m) + 9) // 9
+    complex_expr = (complex(0, m) * x - 1) / (y - 2)
+    @test evaluate(SymbolicUtils.canon_sign(complex_expr), exact_values) == complex(-big(1) // 3, big(m))
 
     for (expr, expected) in (
         ((1 + x) * z, (1 + x) * z),
@@ -74,12 +76,30 @@ end
     power = only(filter(SymbolicUtils.ispow, arguments(odd_num)))
     @test getmetadata(power, Val{:fraction_sign}, nothing) === :keep
     base = 1 - x
-    @test isequal(simplify_fractions(odd_num * base / base^2), -(base^2))
+    combined = odd_num * base
+    @test isequal(combined, -(base^4))
+    combined_power = only(filter(SymbolicUtils.ispow, arguments(combined)))
+    @test getmetadata(combined_power, Val{:fraction_sign}, nothing) === nothing
+    @test isequal(simplify_fractions(combined / base^2), -(base^2))
 
     tagged_fraction = setmetadata((x - 1) / (y - 2), Val{:fraction_sign}, :keep)
     result = simplify_fractions(tagged_fraction)
     @test isequal(result, (1 - x) / (2 - y))
     @test getmetadata(result, Val{:fraction_sign}, nothing) === :keep
+
+    tagged_num = setmetadata(-2x, Val{:fraction_sign}, :numerator)
+    tagged_den = setmetadata(-3y, Val{:fraction_sign}, :denominator)
+    fraction = SymbolicUtils.BSImpl.Div{SymbolicUtils.SymReal}(tagged_num, tagged_den, false; type = Real)
+    num, den = arguments(fraction)
+    @test getmetadata(num, Val{:fraction_sign}, nothing) === :numerator
+    @test getmetadata(den, Val{:fraction_sign}, nothing) === :denominator
+    result = simplify_fractions(fraction)
+    @test isequal(result, 2x / 3y)
+    num, den = arguments(result)
+    @test getmetadata(num, Val{:fraction_sign}, nothing) === :numerator
+    @test getmetadata(den, Val{:fraction_sign}, nothing) === :denominator
+    @test getmetadata(tagged_num / 2, Val{:fraction_sign}, nothing) === :numerator
+    @test getmetadata(last(arguments(2 / tagged_den)), Val{:fraction_sign}, nothing) === :denominator
 end
 
 @testset "expand" begin

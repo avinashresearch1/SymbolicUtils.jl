@@ -153,6 +153,13 @@ function _mul_worker!(::Type{T}, num_coeff, den_coeff, num_dict, den_dict, term)
             BSImpl.Const(; val) => (num_coeff[] *= val)
             BSImpl.AddMul(; coeff, dict, variant) && if variant == AddMulVariant.MUL end => begin
                 num_coeff[] *= coeff
+                if length(dict) == 1
+                    factor, exponent = first(dict)
+                    if isone(exponent) && ispow(factor) && metadata(factor) !== nothing
+                        # A tagged power is kept intact until it participates in a new product.
+                        return _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, factor)
+                    end
+                end
                 for (k, v) in dict
                     _accumulate!(num_dict, k, v)
                 end

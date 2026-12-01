@@ -255,10 +255,10 @@ function Div{T}(n, d, simplified; type = promote_symtype(/, symtype(n), symtype(
                 c2 = tmp.den
             end
             n = Const{T}(c1)
-            d = Mul{T}(c2, dict, ; type, shape)
+            d = Mul{T}(c2, dict, ; type, shape, metadata = metadata(d))
         end
         (BSImpl.AddMul(; coeff, dict, type, shape, variant), BSImpl.Const(; val)) && if variant == AddMulVariant.MUL end => begin
-            return Mul{T}(safe_div(coeff, val), dict, ; type, shape)
+            return Mul{T}(safe_div(coeff, val), dict, ; type, shape, metadata = metadata(n))
         end
         (BSImpl.AddMul(; coeff = c1, dict = d1, type = t1, shape = sh1, variant = v1),
             BSImpl.AddMul(; coeff = c2, dict = d2, type = t2, shape = sh2, variant = v2)) &&
@@ -269,8 +269,8 @@ function Div{T}(n, d, simplified; type = promote_symtype(/, symtype(n), symtype(
                 c1 = tmp.num
                 c2 = tmp.den
             end
-            n = Mul{T}(c1, d1, ; type = t1, shape = sh1)
-            d = Mul{T}(c2, d2, ; type = t2, shape = sh2)
+            n = Mul{T}(c1, d1, ; type = t1, shape = sh1, metadata = metadata(n))
+            d = Mul{T}(c2, d2, ; type = t2, shape = sh2, metadata = metadata(d))
         end
         _ => nothing
     end
