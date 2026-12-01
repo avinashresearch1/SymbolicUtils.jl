@@ -398,6 +398,11 @@ mutable struct TerminalObject
 end
 SymbolicUtils.unwrap(w::TerminalObject) = ((w.calls += 1) == 1 ? w : "unwrapped twice")
 
+struct CustomLoweringToken
+    value
+end
+(cs::Code.CodegenState)(token::CustomLoweringToken) = cs(token.value)
+
 @testset "normal codegen dispatch with or without tables" begin
     primitive = Code.SpawnFetch{Code.Multithreaded}([], +)
     @syms other_variant::Real vartype = SafeReal
@@ -406,6 +411,11 @@ SymbolicUtils.unwrap(w::TerminalObject) = ((w.calls += 1) == 1 ? w : "unwrapped 
         @test call(ex, Vector{Any}(undef, 20), pv)[1] === primitive
         ex = build(Any[CountedSymbolic(MakeTuple((31,))); ones(19)]; rewrites)
         @test call(ex, Vector{Any}(undef, 20), pv)[1] == (31,)
+        for token in (CustomLoweringToken(p[1]), CountedSymbolic(CustomLoweringToken(p[1])))
+            ex = build(Any[token; fill(p[1], 19)]; rewrites)
+            @test !uses_tables(ex)
+            @test call(ex, Vector{Any}(undef, 20), pv) == fill(pv[1], 20)
+        end
         @test_throws MethodError build(Any[other_variant; ones(19)]; rewrites)
         @test_throws MethodError build(Any[SU.Const{SafeReal}(8); ones(19)]; rewrites)
     end
@@ -439,6 +449,12 @@ end
     @test call(above, Vector{Any}(undef, 20), pv)[1] === obj
     @test number.calls == 1
     @test obj.calls == 1
+
+    UNWRAP_COUNT[] = 0
+    nested = build(Any[MakeTuple((CountedUnwrap(),)); CountedUnwrap(); ones(18)]; rewrites = with_tables())
+    @test uses_tables(nested)
+    @test call(nested, Vector{Any}(undef, 20), pv)[1:2] == [(1,), 2]
+    @test UNWRAP_COUNT[] == 2
 end
 
 @testset "ArrayMaker and array_literal: what tables must not change" begin
