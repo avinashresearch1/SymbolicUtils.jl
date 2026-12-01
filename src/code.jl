@@ -1248,7 +1248,8 @@ returns the `arr`. Defaults to `false`, in which case the block returns `nothing
 
 `fast_toexpr` writes in the order of `elems` by default. When distinct indices of
 `arr` have disjoint storage, setting [`SCALAR_WRITE_TABLES_KEY`](@ref) to `true`
-in the rewrites allows numeric constants to be written first from tables.
+in the rewrites allows numeric constants from an `Array` or tuple of elements
+to be written first from tables.
 """
 SetArray
 

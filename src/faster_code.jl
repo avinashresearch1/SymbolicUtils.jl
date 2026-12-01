@@ -2136,14 +2136,9 @@ function (cs::CodegenState)(ex::SetArray)
     elems = ex.elems
     # The constants are looked for before code is generated for any element. Elements
     # that can only be iterated once are left to be generated one by one.
-    tabled = if scalar_write_tables(cs)
-        if elems isa AbstractArray && !(elems isa Array)
-            elems = collect(elems)
-        end
-        elems isa Union{Array, Tuple} ? setarray_constants(cs, elems) : nothing
-    else
-        nothing
-    end
+    # Custom arrays may also compute or reuse elements as they are read.
+    tabled = scalar_write_tables(cs) && elems isa Union{Array, Tuple} ?
+        setarray_constants(cs, elems) : nothing
     values = Any[]
     if tabled === nothing
         idxs = Any[]

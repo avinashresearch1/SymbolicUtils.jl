@@ -228,11 +228,13 @@ Base.getindex(v::ReusedElements, i::Int) = (v.element.value = i; v.element)
     # Any other array is read once per element.
     counted = CountedReads(Any[i == 2 ? p[1] : 3.0 for i in 1:20], zeros(Int, 20))
     ex = build(counted; rewrites = with_tables())
-    @test uses_tables(ex) && all(==(1), counted.reads)
+    @test !uses_tables(ex)
     @test call(ex, zeros(60), pv)[1:20] == [i == 2 ? pv[1] : 3.0 for i in 1:20]
+    ex = build(counted.elems; rewrites = with_tables())
+    @test uses_tables(ex) && all(==(1), counted.reads)
     @test uses_tables(build(Tuple(Any[i == 2 ? p[1] : 3.0 for i in 1:20]); rewrites = with_tables()))
 
-    for rewrites in (Dict{Any, Any}(), without_tables())
+    for rewrites in (Dict{Any, Any}(), without_tables(), with_tables())
         ex = build(ReusedElements(SharedElement(0)); rewrites)
         @test call(ex, zeros(Int, 20), pv) == collect(1:20)
     end
@@ -402,6 +404,8 @@ SymbolicUtils.unwrap(w::TerminalObject) = ((w.calls += 1) == 1 ? w : "unwrapped 
     for rewrites in (without_tables(), with_tables())
         ex = build(Any[primitive; ones(19)]; rewrites)
         @test call(ex, Vector{Any}(undef, 20), pv)[1] === primitive
+        ex = build(Any[CountedSymbolic(MakeTuple((31,))); ones(19)]; rewrites)
+        @test call(ex, Vector{Any}(undef, 20), pv)[1] == (31,)
         @test_throws MethodError build(Any[other_variant; ones(19)]; rewrites)
         @test_throws MethodError build(Any[SU.Const{SafeReal}(8); ones(19)]; rewrites)
     end
