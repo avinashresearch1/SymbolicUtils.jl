@@ -2097,7 +2097,7 @@ function setarray_value(
         constant = unwrap_const(val)
         constant isa Number && return constant, true
     end
-    return cs(val)::Symbol, false
+    return cs(val), false
 end
 
 """
@@ -2157,7 +2157,7 @@ function (cs::CodegenState)(ex::SetArray)
                 push!(idxs, i)
             end
             value, constant = setarray_value(cs, elem isa AtIndex ? elem.elem : elem, methods, fallback, symbolic)
-            push!(values, value)
+            push!(values, constant ? value : (value::Symbol))
             push!(isconst, constant)
         end
         indices = setarray_indices(idxs)

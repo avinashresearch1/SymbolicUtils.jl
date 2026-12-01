@@ -441,6 +441,16 @@ end
         res = call(ex, fill(-1.0, 21), pv)
         @test res[2] == -1
         @test res[21] == 7
+
+        assigned = Any[AtIndex(Assignment(:(slot[1]), 1), 2); fill(2, 19)]
+        ex = Code.fast_toexpr(
+            Func(Any[out, p, :slot], [], SetArray(false, out, assigned, true)),
+            IRStructure{SymReal}(), rewrites
+        )
+        @test !uses_tables(ex)
+        slot = [0]
+        @test call(ex, zeros(20), pv, slot) == fill(2.0, 20)
+        @test slot == [1]
     end
 
     elems = Any[ones(20)...]
