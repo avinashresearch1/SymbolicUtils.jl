@@ -209,6 +209,17 @@ end
 Base.size(v::CountedReads) = size(v.elems)
 Base.getindex(v::CountedReads, i::Int) = (v.reads[i] += 1; v.elems[i])
 
+mutable struct SharedElement
+    value::Int
+end
+SymbolicUtils.unwrap(w::SharedElement) = w.value
+
+struct ReusedElements <: AbstractVector{Any}
+    element::SharedElement
+end
+Base.size(::ReusedElements) = (20,)
+Base.getindex(v::ReusedElements, i::Int) = (v.element.value = i; v.element)
+
 @testset "elements given as an iterator" begin
     # An iterator that can only be consumed once is generated element by element.
     ex = build(Iterators.Stateful(Any[i == 2 ? p[1] : 3.0 for i in 1:20]); rewrites = with_tables())
@@ -220,6 +231,11 @@ Base.getindex(v::CountedReads, i::Int) = (v.reads[i] += 1; v.elems[i])
     @test uses_tables(ex) && all(==(1), counted.reads)
     @test call(ex, zeros(60), pv)[1:20] == [i == 2 ? pv[1] : 3.0 for i in 1:20]
     @test uses_tables(build(Tuple(Any[i == 2 ? p[1] : 3.0 for i in 1:20]); rewrites = with_tables()))
+
+    for rewrites in (Dict{Any, Any}(), without_tables())
+        ex = build(ReusedElements(SharedElement(0)); rewrites)
+        @test call(ex, zeros(Int, 20), pv) == collect(1:20)
+    end
 end
 
 @testset "bounds" begin
@@ -379,6 +395,17 @@ mutable struct TerminalObject
     calls::Int
 end
 SymbolicUtils.unwrap(w::TerminalObject) = ((w.calls += 1) == 1 ? w : "unwrapped twice")
+
+@testset "normal codegen dispatch with or without tables" begin
+    primitive = Code.SpawnFetch{Code.Multithreaded}([], +)
+    @syms other_variant::Real vartype = SafeReal
+    for rewrites in (without_tables(), with_tables())
+        ex = build(Any[primitive; ones(19)]; rewrites)
+        @test call(ex, Vector{Any}(undef, 20), pv)[1] === primitive
+        @test_throws MethodError build(Any[other_variant; ones(19)]; rewrites)
+        @test_throws MethodError build(Any[SU.Const{SafeReal}(8); ones(19)]; rewrites)
+    end
+end
 
 @testset "constants are unwrapped once" begin
     UNWRAP_COUNT[] = 0

@@ -1626,7 +1626,7 @@ function (cs::CodegenState)(arr::AbstractArray)
     if uarr !== arr
         return cs(uarr)
     end
-    return codegen_unwrapped(cs, arr)
+    return cs(MakeArray(arr, typeof(arr)))
 end
 
 function (cs::CodegenState)(arr::Union{SparseVector, SparseMatrixCSC})
@@ -1638,10 +1638,10 @@ function (cs::CodegenState)(@nospecialize(thing))
     if uthing !== thing
         return cs(uthing)
     end
-    return codegen_unwrapped(cs, thing)
+    return declare!(cs, get_misc_identifier(cs), thing)
 end
 
-codegen_unwrapped(cs::CodegenState{T}, expr::BasicSymbolic{T}) where {T} = cs(expr)
+codegen_unwrapped(cs::CodegenState, expr::BasicSymbolic) = cs(expr)
 codegen_unwrapped(cs::CodegenState, expr::CodegenPrimitive) = cs(expr)
 codegen_unwrapped(cs::CodegenState, arr::Union{SparseVector, SparseMatrixCSC}) = cs(arr)
 codegen_unwrapped(cs::CodegenState, arr::AbstractArray) = cs(MakeArray(arr, typeof(arr)))
@@ -2086,16 +2086,15 @@ end
 
 
 """
-    setarray_unwrap(cs, val)
+    setarray_unwrap(val)
 
 The element `val` of a `SetArray` with its wrappers removed, as `cs(val)` removes them.
 """
-function setarray_unwrap(cs::CodegenState, @nospecialize(val))
+function setarray_unwrap(@nospecialize(val))
     unwrapped = unwrap(val)
-    return unwrapped === val ? val : setarray_unwrap(cs, unwrapped)
+    return unwrapped === val ? val : setarray_unwrap(unwrapped)
 end
-setarray_unwrap(::CodegenState{T}, val::BasicSymbolic{T}) where {T} = val
-setarray_unwrap(::CodegenState, val::Union{CodegenPrimitive, SparseVector, SparseMatrixCSC}) = val
+setarray_unwrap(val::Union{BasicSymbolic, CodegenPrimitive, SparseVector, SparseMatrixCSC}) = val
 
 """
     setarray_constants(cs, elems)
@@ -2109,8 +2108,7 @@ or `nothing` for each element, or `nothing` in place of the vector if there are 
 constants for tables; and the range the indices span, or `nothing` if they do not form
 one.
 """
-function setarray_constants(cs::CodegenState, elems)
-    scalar_write_tables(cs) || return nothing
+function setarray_constants(::CodegenState{T}, elems) where {T}
     length(elems) >= SCALAR_WRITE_TABLES_MIN || return nothing
     seen = Set{Int}()
     for (i, elem) in enumerate(elems)
@@ -2122,9 +2120,9 @@ function setarray_constants(cs::CodegenState, elems)
     unwrapped = Any[]
     consts = Any[]
     for elem in elems
-        val = setarray_unwrap(cs, elem isa AtIndex ? elem.elem : elem)
+        val = setarray_unwrap(elem isa AtIndex ? elem.elem : elem)
         push!(unwrapped, val)
-        c = unwrap_const(val)
+        c = val isa BasicSymbolic && !(val isa BasicSymbolic{T}) ? nothing : unwrap_const(val)
         push!(consts, c isa Number ? c : nothing)
     end
     count(!isnothing, consts) >= SCALAR_WRITE_TABLES_MIN || return unwrapped, nothing, nothing
@@ -2138,10 +2136,14 @@ function (cs::CodegenState)(ex::SetArray)
     elems = ex.elems
     # The constants are looked for before code is generated for any element. Elements
     # that can only be iterated once are left to be generated one by one.
-    if elems isa AbstractArray && !(elems isa Array)
-        elems = collect(elems)
+    tabled = if scalar_write_tables(cs)
+        if elems isa AbstractArray && !(elems isa Array)
+            elems = collect(elems)
+        end
+        elems isa Union{Array, Tuple} ? setarray_constants(cs, elems) : nothing
+    else
+        nothing
     end
-    tabled = elems isa Union{Array, Tuple} ? setarray_constants(cs, elems) : nothing
     values = Any[]
     if tabled === nothing
         idxs = Any[]
