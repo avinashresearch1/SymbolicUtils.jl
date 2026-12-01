@@ -2284,6 +2284,25 @@ end
 
 Base.isempty(l::Code.Let) = isempty(l.pairs)
 
+"""
+    canonicalize_ir!(ir) -> IRStructure
+
+After a series of `replace_node!` calls, parent nodes still hold the
+old child symbols in their `arguments()` even though the children's
+IR-index positions hold the new symbols. `IRStructure` tracks these
+inconsistent parents in `ir.non_canonical_idxs`. Any pass that walks
+arguments and dereferences them via `ir.definition` will
+throw on the stale references.
+
+This drains `ir.non_canonical_idxs` by rebuilding the affected expressions
+in dependency order. Returns when the set is empty.
+
+Idempotent on an already-canonical IR.
+"""
+function canonicalize_ir!(ir::IRStructure)
+    return SymbolicUtils.rebuild_noncanonical_ir!(ir)
+end
+
 # Apply optimization rules during CSE
 function apply_optimization_rule(expr::Code.Let, state::Union{Code.CSEState, Code.LazyState}, rules::OptimizationRule)
     match_data = run_detector(rules, expr, state)
@@ -2333,6 +2352,7 @@ function apply_optimization_rules(ir::IRStructure, expr, rules)
         ir = ir_new
     end
 
+    canonicalize_ir!(ir)
     ir, expr
 end
 

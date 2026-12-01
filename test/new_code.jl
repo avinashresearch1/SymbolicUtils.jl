@@ -9,6 +9,7 @@ using LinearAlgebra
 
 using SymbolicUtils: Const
 import SymbolicUtils: replace_node!
+import Graphs
 using Moshi.Match: @match
 import SymbolicUtils.BasicSymbolicImpl as BSImpl
 
@@ -1631,4 +1632,221 @@ end
     lit, ref = build(ifelse(x > 0, 1.0, h)), build(ifelse(x > 0, x, h))
     @test calls(lit, 1.0) == calls(ref, 1.0)
     @test calls(lit, -1.0) == calls(ref, -1.0)
+end
+
+@testset "IR optimization finalizes rewrites" begin
+    @syms a::Real b::Real c::Real d::Real
+
+    function replace_in_ir(old, new, priority = 1)
+        return Code.OptimizationRule(
+            "Replace expression", (ir, _) -> haskey(ir, old) ? old : nothing,
+            (ir, expr, match) -> (replace_node!(ir, match, new); (ir, expr)),
+            priority
+        )
+    end
+
+    @testset "Rebuilt expression" begin
+        ir = IRStructure{SymReal}()
+        root = cos(a + c)
+        idx = populate_ir!(ir, root)
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(a, b)])
+        @test isempty(ir.non_canonical_idxs)
+        @test ir[root] == idx
+        @test isequal(ir[idx], cos(b + c))
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let b = 2.0, c = 3.0
+                    $expr
+                end
+            end
+        ) ≈ cos(5.0)
+    end
+
+    @testset "Replace a dirty call with a leaf" begin
+        ir = IRStructure{SymReal}()
+        child = sin(a)
+        root = cos(child)
+        populate_ir!(ir, root)
+        idx = ir[child]
+        rules = [replace_in_ir(a, b), replace_in_ir(child, d, 2)]
+        ir, root = Code.apply_optimization_rules(ir, root, rules)
+        @test isempty(ir.non_canonical_idxs)
+        @test ir[idx] === d
+        @test isempty(Graphs.outneighbors(ir.dependency_graph, idx))
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let d = 3.0
+                    $expr
+                end
+            end
+        ) ≈ cos(3.0)
+    end
+
+    @testset "Fold to a symbol" begin
+        ir = IRStructure{SymReal}()
+        root = a + c
+        idx = populate_ir!(ir, root)
+        a_idx = ir[a]
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(c, Const{SymReal}(0))])
+        @test isempty(ir.non_canonical_idxs)
+        @test ir[root] == idx
+        @test ir[a] == a_idx
+        @test SymbolicUtils.issym(ir[idx])
+        @test isempty(Graphs.outneighbors(ir.dependency_graph, idx))
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let a = 2.0
+                    $expr
+                end
+            end
+        ) == 2.0
+    end
+
+    @testset "A computed constant is independent of an equal constant" begin
+        ir = IRStructure{SymReal}()
+        existing = Const{SymReal}(5)
+        existing_idx = populate_ir!(ir, existing)
+        root = a + 2
+        idx = populate_ir!(ir, root)
+        consumer = sin(root)
+        product = b * root
+        other_consumer = cos(sin(existing))
+        populate_ir!(ir, consumer)
+        populate_ir!(ir, product)
+        populate_ir!(ir, other_consumer)
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(a, Const{SymReal}(3))])
+        @test ir[existing] == existing_idx
+        @test isempty(Graphs.outneighbors(ir.dependency_graph, idx))
+        @test isequal(ir[idx], existing)
+        @test ir[ir[idx]] == idx
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(existing, Const{SymReal}(6))])
+        @test isempty(ir.non_canonical_idxs)
+        @test SymbolicUtils.unwrap_const(ir[existing_idx]) == 6
+        @test eval(Code.fast_toexpr(root, ir, Dict())) == 5
+        @test eval(Code.fast_toexpr(consumer, ir, Dict())) ≈ sin(5)
+        @test eval(Code.fast_toexpr(other_consumer, ir, Dict())) ≈ cos(sin(6))
+        expr = Code.fast_toexpr(product, ir, Dict())
+        @test eval(
+            quote
+                let b = 2.0
+                    $expr
+                end
+            end
+        ) == 10.0
+    end
+
+    @testset "Replacing a dirty call resolves a saved expression handle" begin
+        ir = IRStructure{SymReal}()
+        saved = sin(a)
+        saved_idx = populate_ir!(ir, saved)
+        ir, _ = Code.apply_optimization_rules(ir, saved, [replace_in_ir(a, b)])
+        replaced = tan(d)
+        root = sin(replaced)
+        populate_ir!(ir, root)
+        replaced_idx = ir[replaced]
+        rules = [replace_in_ir(d, c), replace_in_ir(replaced, cos(exp(saved)), 2)]
+        ir, root = Code.apply_optimization_rules(ir, root, rules)
+        @test isempty(ir.non_canonical_idxs)
+        nested_idx = only(Graphs.outneighbors(ir.dependency_graph, replaced_idx))
+        @test only(arguments(ir[replaced_idx])) === ir[nested_idx]
+        @test only(Graphs.outneighbors(ir.dependency_graph, nested_idx)) == saved_idx
+        @test only(arguments(ir[nested_idx])) === ir[saved_idx]
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let a = 0.0, b = 1.0
+                    $expr
+                end
+            end
+        ) ≈ sin(cos(exp(sin(1.0))))
+    end
+
+    @testset "A saved expression used as a replacement" begin
+        ir = IRStructure{SymReal}()
+        saved = sin(a)
+        saved_idx = populate_ir!(ir, saved)
+        d_idx = populate_ir!(ir, d)
+        ir, _ = Code.apply_optimization_rules(ir, saved, [replace_in_ir(a, b)])
+        replace_node!(ir, d, saved)
+        @test only(arguments(ir[d_idx])) === b
+
+        replace_node!(ir, ir[saved_idx], cos(saved))
+        @test isempty(ir.non_canonical_idxs)
+        @test only(Graphs.outneighbors(ir.dependency_graph, saved_idx)) != saved_idx
+        @test isequal(ir[saved_idx], cos(sin(b)))
+    end
+
+    @testset "A dirty expression used as a replacement in the same sequence" begin
+        ir = IRStructure{SymReal}()
+        source = sin(a)
+        root = cos(d)
+        populate_ir!(ir, source)
+        populate_ir!(ir, root)
+        rules = [replace_in_ir(a, b), replace_in_ir(d, source, 2)]
+        ir, root = Code.apply_optimization_rules(ir, root, rules)
+        @test isempty(ir.non_canonical_idxs)
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let a = 0.0, b = 1.0
+                    $expr
+                end
+            end
+        ) ≈ cos(sin(1.0))
+    end
+
+    @testset "Equal operands in separate slots can be rewritten independently" begin
+        ir = IRStructure{SymReal}()
+        root = a + b
+        idx = populate_ir!(ir, root)
+        b_idx = ir[b]
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(b, a)])
+        @test b_idx in Graphs.outneighbors(ir.dependency_graph, idx)
+        ir, root = Code.apply_optimization_rules(ir, root, [replace_in_ir(ir[b_idx], d)])
+        expr = Code.fast_toexpr(root, ir, Dict())
+        @test eval(
+            quote
+                let a = 2.0, d = 3.0
+                    $expr
+                end
+            end
+        ) == 5.0
+    end
+
+    @testset "Fold to an existing call, then rewrite that call" begin
+        ir = IRStructure{SymReal}()
+        shared = sin(a)
+        folded = shared + c
+        separate = cos(shared)
+        folded_idx = populate_ir!(ir, folded)
+        separate_idx = populate_ir!(ir, separate)
+        shared_idx = ir[shared]
+        ir, folded = Code.apply_optimization_rules(ir, folded, [replace_in_ir(c, Const{SymReal}(0))])
+        @test isempty(ir.non_canonical_idxs)
+        @test ir[folded] == folded_idx
+        @test ir[shared] == shared_idx
+        @test only(Graphs.outneighbors(ir.dependency_graph, separate_idx)) == shared_idx
+
+        ir, separate = Code.apply_optimization_rules(ir, separate, [replace_in_ir(shared, exp(a))])
+        @test isempty(ir.non_canonical_idxs)
+        expr = Code.fast_toexpr(separate, ir, Dict())
+        @test eval(
+            quote
+                let a = 0.0
+                    $expr
+                end
+            end
+        ) ≈ cos(1.0)
+        expr = Code.fast_toexpr(folded, ir, Dict())
+        @test eval(
+            quote
+                let a = 0.0
+                    $expr
+                end
+            end
+        ) ≈ 1.0
+    end
 end

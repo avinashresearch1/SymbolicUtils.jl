@@ -375,6 +375,7 @@ function (pc::PopulateClosure{T})() where {T}
     (; ir, expr) = pc
     # `outneighbors`
     expr_uses = Int32[]
+    is_canonical = true
     if iscall(expr)
         # `op` must be processed before `args` to maintain the `outneighbors` ordering
         # invariant: op prefixes the arg neighbors when op isa BasicSymbolic{T}.
@@ -382,6 +383,7 @@ function (pc::PopulateClosure{T})() where {T}
         if op isa BasicSymbolic{T}
             op_idx = populate_ir!(ir, op)
             push!(expr_uses, op_idx)
+            is_canonical = ir[op_idx] === op
         end
         args = parent(arguments(expr))
         sizehint!(expr_uses, length(args) + 1)
@@ -389,6 +391,7 @@ function (pc::PopulateClosure{T})() where {T}
             # Add each argument to the IR. This is effectively a postorder traversal.
             arg_idx = populate_ir!(ir, arg)
             push!(expr_uses, arg_idx)
+            is_canonical &= ir[arg_idx] === arg
         end
     end
     # Edges are added in argument order to preserve the outneighbors == arguments invariant.
@@ -400,6 +403,7 @@ function (pc::PopulateClosure{T})() where {T}
     empty!(expr_uses)
     # Add `expr` to the IR
     push!(ir.symbols, expr)
+    is_canonical || push!(ir.non_canonical_idxs, idx)
 
     buffer = get!(Returns(expr_uses), ir.weak_definitions, expr)
     push!(buffer, idx)
@@ -764,6 +768,16 @@ end
 get_substitution_dict(sub::IRSubstituter) = sub.rules
 clear_cache!(sub::IRSubstituter) = empty!(sub.cache)
 
+function populate_substitution!(ir::IRStructure, expr::BasicSymbolic)
+    idx = populate_ir!(ir, expr)
+    if !isempty(ir.non_canonical_idxs)
+        # The substitution walk can already hold the IR's traversal buffers.
+        reachability = get_reachability(ir, idx)
+        push!(reachability, idx)
+        rebuild_noncanonical_nodes!(ir, reachability)
+    end
+    return idx
+end
 
 """
     $TYPEDSIGNATURES
@@ -786,7 +800,7 @@ function substitute_ir!(sub::IRSubstituter{Fold, T}, idx::Int32) where {Fold, T}
     idxsym = ir[idx]
     other = get(rules, idxsym, nothing)
     if other isa BasicSymbolic{T}
-        return sub.cache[idx] = populate_ir!(ir, other)
+        return sub.cache[idx] = populate_substitution!(ir, other)
     end
     if !filterer(idxsym)
         # Match behavior with `DefaultSubstituter`. A filtered expression does not
@@ -834,7 +848,7 @@ function substitute_ir!(sub::IRSubstituter{Fold, T}, idx::Int32) where {Fold, T}
         sym = ir[i]
         other = get(rules, sym, nothing)
         if other isa BasicSymbolic{T}
-            sub.cache[i] = populate_ir!(ir, other)
+            sub.cache[i] = populate_substitution!(ir, other)
             modified[i] = true
             continue
         end
@@ -908,7 +922,7 @@ function substitute_ir!(sub::IRSubstituter{Fold, T}, idx::Int32) where {Fold, T}
             maketerm(BasicSymbolic{T}, op, args, metadata(i_sym))::BasicSymbolic{T}
         end
 
-        sub.cache[i] = populate_ir!(ir, newsym)
+        sub.cache[i] = populate_substitution!(ir, newsym)
     end
 
     # `idx` was in the queue, so it is now in the cache
@@ -920,7 +934,8 @@ function (sub::IRSubstituter{Fold, T})(expr::BasicSymbolic{T}) where {Fold, T}
     filterer = sub.filterer
     ir = sub.ir
 
-    idx = populate_ir!(ir, expr)
+    require_canonical(ir)
+    idx = populate_substitution!(ir, expr)
     newidx = substitute_ir!(sub, idx)
     return ir[newidx]
 end
@@ -939,46 +954,95 @@ wrapped in an `identity` term.
 """
 function replace_node!(ir::IRStructure{T}, old::BasicSymbolic{T}, new::BasicSymbolic{T}) where {T}
     idx = ir[old]
+    source = get(ir.definition, new, nothing)
+    if source !== nothing
+        new = get_canonical_expr!(ir, source)
+    end
+    previous = ir[idx]
+    if length(ir.definition) > length(ir)
+        aliases = IdDict{BasicSymbolic{T}, BasicSymbolic{T}}()
+        collect_replacement_aliases!(aliases, ir, new, idx, previous)
+        if !isempty(aliases)
+            # Resolve references to the destination's previous value before it is overwritten.
+            previous = get_canonical_expr!(ir, idx)
+            for alias in keys(aliases)
+                aliases[alias] = previous
+            end
+            new = substitute(new, aliases)
+        end
+    end
     # Any nodes that currently depend on `old` are non-canonical
     union!(ir.non_canonical_idxs, Graphs.inneighbors(ir.dependency_graph, idx))
+    delete!(ir.non_canonical_idxs, idx)
 
     # If `ir` already contains `new`, then proceeding normally would
     # break `IRStructure` invariants. `ir.definition` already contains `new`,
     # so after this function it would point to `old`, and the index it used
     # to point to would also contain `new` but not be referred to in `definition`.
     if haskey(ir, new)
-        if isconst(new)
-            # We can't `setmetadata` on `Const`
-            new = BSImpl.Term{T}(
-                identity, ArgsT{T}((new,));
-                type = symtype(new), shape = shape(new)
-            )
-        end
-        new = setmetadata(new, typeof(replace_node!), Ref(nothing))
+        new = distinguish_ir_symbol(new)
     end
     ir.symbols[idx] = new
-    delete!(ir.definition, old)
+    old === previous || delete!(ir.definition, old)
+    delete!(ir.definition, previous)
     ir.definition[new] = idx
-    weakdefs = ir.weak_definitions[old]
+    weakdefs = ir.weak_definitions[previous]
     filter!(!isequal(idx), weakdefs)
-    isempty(weakdefs) && delete!(ir.weak_definitions, old)
+    isempty(weakdefs) && delete!(ir.weak_definitions, previous)
 
     buffer = get!(() -> Int32[], ir.weak_definitions, new)
     push!(buffer, idx)
 
+    rebuild_ir_edges!(ir, idx, new) || push!(ir.non_canonical_idxs, idx)
+    return nothing
+end
+
+function collect_replacement_aliases!(aliases, ir::IRStructure{T}, expr::BasicSymbolic{T}, idx, previous) where {T}
+    source = get(ir.definition, expr, nothing)
+    if source === idx
+        expr === previous || (aliases[expr] = previous)
+    elseif source === nothing && iscall(expr)
+        op = operation(expr)
+        if op isa BasicSymbolic{T}
+            collect_replacement_aliases!(aliases, ir, op, idx, previous)
+        end
+        for arg in arguments(expr)
+            collect_replacement_aliases!(aliases, ir, arg, idx, previous)
+        end
+    end
+    return nothing
+end
+
+function distinguish_ir_symbol(sym::BasicSymbolic{T}; wrap = isconst(sym)) where {T}
+    if wrap
+        # We can't `setmetadata` on `Const`
+        sym = BSImpl.Term{T}(
+            identity, ArgsT{T}((sym,));
+            type = symtype(sym), shape = shape(sym)
+        )
+    end
+    return setmetadata(sym, typeof(replace_node!), Ref(nothing))
+end
+
+function rebuild_ir_edges!(ir::IRStructure{T}, idx::Integer, new::BasicSymbolic{T}) where {T}
     rem_outedges!(ir.dependency_graph, idx)
 
-    iscall(new) || return
+    iscall(new) || return true
 
+    is_canonical = true
     op = operation(new)
     if op isa BasicSymbolic{T}
-        Graphs.add_edge!(ir.dependency_graph, idx, populate_ir!(ir, op))
+        op_idx = populate_ir!(ir, op)
+        Graphs.add_edge!(ir.dependency_graph, idx, op_idx)
+        is_canonical = ir[op_idx] === op
     end
     args = parent(arguments(new))
     @union_split_smallvec args for arg in args
-        Graphs.add_edge!(ir.dependency_graph, idx, populate_ir!(ir, arg))
+        arg_idx = populate_ir!(ir, arg)
+        Graphs.add_edge!(ir.dependency_graph, idx, arg_idx)
+        is_canonical &= ir[arg_idx] === arg
     end
-    return nothing
+    return is_canonical
 end
 
 """
@@ -1030,12 +1094,89 @@ Helper function for `get_canonical_expr`. Returns the canonical expression at in
 by recursively descending through the DAG.
 """
 function __get_canonical_expr(ir::IRStructure{T}, idx::Integer) where {T}
-    i_sym = ir[idx]
-
     reachability = get_cached_idxs!(ir)
     empty!(reachability)
     get_reachability!(reachability, ir, idx; visited = get_cached_mask!(ir, length(ir)))
     push!(reachability, idx)
+    rebuild_noncanonical_nodes!(ir, reachability)
+    return ir[idx]
+end
+
+function rebuild_noncanonical_ir!(ir::IRStructure)
+    isempty(ir.non_canonical_idxs) && return ir
+    affected = get_cached_idxs!(ir)
+    empty!(affected)
+    # Walk toward users of each dirty node. Reverse postorder puts dependencies first.
+    rdfs = RecursiveDFS(
+        ir.dependency_graph;
+        neighbors_fn = Graphs.inneighbors, on_exit = PushToBuffer(affected),
+        visited = get_cached_mask!(ir, length(ir))
+    )
+    for idx in ir.non_canonical_idxs
+        rdfs(idx)
+    end
+    rebuild_noncanonical_nodes!(ir, Iterators.reverse(affected))
+    require_canonical(ir)
+    return ir
+end
+
+function preserve_ir_arithmetic(ir::IRStructure{T}, op, operands, nbors, normalized, meta) where {T}
+    for operand in operands
+        if length(ir.weak_definitions[operand]) > 1 &&
+                any(other -> other !== operand && isequal(other, operand), operands)
+            # Equal expressions at different slots can be rewritten independently.
+            return BSImpl.Term{T}(
+                op, operands; type = symtype(normalized), shape = shape(normalized),
+                metadata = meta
+            )
+        end
+    end
+    any(operand -> operand === normalized, operands) && return normalized
+    args = parent(arguments(normalized))
+    preserved_args = nothing
+    for (i, arg) in pairs(args)
+        any(operand -> operand === arg, operands) && continue
+        if isaddmul(normalized) && isconst(arg)
+            val = unwrap_const(arg)
+            j = findfirst(operands) do operand
+                isconst(operand) && typeof(unwrap_const(operand)) === typeof(val) && isequal(unwrap_const(operand), val)
+            end
+            if j !== nothing
+                preserved_args === nothing && (preserved_args = copy(args))
+                preserved_args[i] = operands[j]
+                continue
+            end
+        end
+        if ir_normalization_conflict(ir, arg, nbors)
+            # A synthesized operand must not bind to a different computation.
+            return BSImpl.Term{T}(
+                op, operands; type = symtype(normalized), shape = shape(normalized),
+                metadata = meta
+            )
+        end
+    end
+    if preserved_args !== nothing
+        # AddMul reconstructs coefficients from numbers. Use a private argument cache
+        # so the normalized arithmetic keeps the original constant operand's slot.
+        normalized = distinguish_ir_symbol(normalized)
+        _publish_cached_arguments!(normalized.args, preserved_args)
+    end
+    return normalized
+end
+
+function ir_normalization_conflict(ir::IRStructure{T}, arg::BasicSymbolic{T}, nbors) where {T}
+    existing = get(ir.definition, arg, nothing)
+    if existing !== nothing
+        return ir[existing] !== arg ||
+            !any(src -> src == existing || Graphs.has_path(ir.dependency_graph, src, existing), nbors)
+    end
+    iscall(arg) || return false
+    op = operation(arg)
+    return (op isa BasicSymbolic{T} && ir_normalization_conflict(ir, op, nbors)) ||
+        any(child -> ir_normalization_conflict(ir, child, nbors), arguments(arg))
+end
+
+function rebuild_noncanonical_nodes!(ir::IRStructure{T}, reachability) where {T}
     # `reachability` is in topological order. We can iterate over it, and update
     # any non-canonical nodes as we encounter them. Once we update a node, we mark
     # all its `inneighbors` as non-canonical.
@@ -1070,7 +1211,23 @@ function __get_canonical_expr(ir::IRStructure{T}, idx::Integer) where {T}
             end
         end
         # Update the expression for this node
-        ir.symbols[node] = new_sym = maketerm(BasicSymbolic{T}, op, new_args, metadata(i_sym))::BasicSymbolic{T}
+        meta = metadata(i_sym)
+        new_sym = maketerm(BasicSymbolic{T}, op, new_args, meta)::BasicSymbolic{T}
+        if iscall(new_sym) && (op === (+) || op === (*) || op === (-) || op === (/) || op === (^))
+            new_sym = preserve_ir_arithmetic(ir, op, new_args, nbors, new_sym, meta)
+        end
+        existing = get(ir.definition, new_sym, node)
+        if existing != node
+            if isconst(new_sym)
+                # Give the folded constant its own identity without interning it.
+                new_sym = BSImpl.Const{T}(unwrap_const(new_sym), zero(UInt), generate_id())
+            else
+                # A folded call can keep using an existing call's result without taking its slot.
+                wrap = iscall(new_sym) && ir[existing] === new_sym && existing in nbors
+                new_sym = distinguish_ir_symbol(new_sym; wrap)
+            end
+        end
+        ir.symbols[node] = new_sym
         ir.definition[new_sym] = node
         weakdefs = ir.weak_definitions[i_sym]
         if length(weakdefs) == 1
@@ -1080,23 +1237,13 @@ function __get_canonical_expr(ir::IRStructure{T}, idx::Integer) where {T}
         end
         weakdefs = get!(Vector{Int32}, ir.weak_definitions, new_sym)
         push!(weakdefs, node)
-        rem_outedges!(ir.dependency_graph, node)
-
-        if iscall(new_sym)
-            if op isa BasicSymbolic{T}
-                Graphs.add_edge!(ir.dependency_graph, node, populate_ir!(ir, op))
-            end
-            args = parent(arguments(new_sym))
-            @union_split_smallvec args for arg in args
-                Graphs.add_edge!(ir.dependency_graph, node, populate_ir!(ir, arg))
-            end
-        end
         # `node` is now canonical
         delete!(ir.non_canonical_idxs, node)
+        rebuild_ir_edges!(ir, node, new_sym) || push!(ir.non_canonical_idxs, node)
         # All its `inneighbors` are still non-canonical
         union!(ir.non_canonical_idxs, Graphs.inneighbors(ir.dependency_graph, node))
     end
 
-    return ir[idx]
+    return nothing
 end
 

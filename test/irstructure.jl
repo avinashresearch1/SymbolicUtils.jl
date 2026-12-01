@@ -806,3 +806,122 @@ end
         @test isempty(Graphs.outneighbors(ir.dependency_graph, read_idx))
     end
 end
+
+@testset "Canonicalizing a rebuilt term preserves other slots" begin
+    @syms a::Real b::Real c::Real d::Real
+    ir = IRStructure{SymReal}()
+    original = sin(a)
+    existing = sin(b)
+    idx = populate_ir!(ir, original)
+    replace_node!(ir, a, b)
+    parent_idx = populate_ir!(ir, cos(existing))
+    existing_idx = ir[existing]
+
+    SU.get_canonical_expr!(ir, idx)
+    @test isempty(ir.non_canonical_idxs)
+    @test ir[original] == idx
+    @test ir[existing] == existing_idx
+    @test only(Graphs.outneighbors(ir.dependency_graph, parent_idx)) == existing_idx
+
+    replace_node!(ir, existing, c)
+    SU.get_canonical_expr!(ir, parent_idx)
+    expr = SU.Code.fast_toexpr(ir[parent_idx], ir, Dict())
+    @test eval(
+        quote
+            let b = 0.0, c = 1.0
+                $expr
+            end
+        end
+    ) ≈ cos(1.0)
+
+    replace_node!(ir, original, d)
+    @test ir[idx] === d
+    @test ir[parent_idx] === cos(c)
+end
+
+@testset "Arithmetic normalization preserves current operands" begin
+    @syms a::Real b::Real c::Real
+    ir = IRStructure{SymReal}()
+    saved = 2 * a
+    saved_idx = populate_ir!(ir, saved)
+    three_idx = populate_ir!(ir, SU.Const{SymReal}(3))
+    replace_edge!(ir, saved_idx, ir[SU.Const{SymReal}(2)], three_idx)
+    @test isequal(SU.get_canonical_expr!(ir, saved_idx), 3 * a)
+
+    root = a + b + c
+    idx = populate_ir!(ir, root)
+    replace_edge!(ir, idx, ir[b], ir[a])
+    SU.get_canonical_expr!(ir, idx)
+    @test isempty(ir.non_canonical_idxs)
+    @test ir[saved] == saved_idx
+    args = arguments(ir[idx])
+    edges = Graphs.outneighbors(ir.dependency_graph, idx)
+    @test length(args) == length(edges)
+    @test all(((arg, edge),) -> arg === ir[edge], zip(args, edges))
+    expr = SU.Code.fast_toexpr(root, ir, Dict())
+    @test eval(
+        quote
+            let a = 2.0, c = 1.0
+                $expr
+            end
+        end
+    ) == 5.0
+end
+
+@testset "A folded call retains the surviving dependency" begin
+    @syms a::Real b::Real
+    ir = IRStructure{SymReal}()
+    shared = sin(a)
+    root = shared + b
+    idx = populate_ir!(ir, root)
+    shared_idx = ir[shared]
+    replace_node!(ir, b, SU.Const{SymReal}(0))
+    SU.get_canonical_expr!(ir, idx)
+    @test only(Graphs.outneighbors(ir.dependency_graph, idx)) == shared_idx
+
+    replace_node!(ir, shared, exp(a))
+    expr = SU.get_canonical_expr!(ir, idx)
+    @test isempty(ir.non_canonical_idxs)
+    @test only(arguments(expr)) === ir[shared_idx]
+end
+
+@testset "A synthesized factor does not capture an unrelated constant" begin
+    @syms a::Real b::Real c::Real
+    ir = IRStructure{SymReal}()
+    two = SU.Const{SymReal}(2)
+    populate_ir!(ir, two)
+    root = a + b + c
+    idx = populate_ir!(ir, root)
+    replace_edge!(ir, idx, ir[b], ir[a])
+    SU.get_canonical_expr!(ir, idx)
+
+    replace_node!(ir, two, SU.Const{SymReal}(3))
+    @test isempty(ir.non_canonical_idxs)
+    expr = SU.Code.fast_toexpr(root, ir, Dict())
+    @test eval(
+        quote
+            let a = 2.0, c = 1.0
+                $expr
+            end
+        end
+    ) == 5.0
+end
+
+@testset "IR substitution can compose a saved expression" begin
+    @syms a::Real b::Real c::Real
+    ir = IRStructure{SymReal}()
+    saved = sin(a)
+    idx = populate_ir!(ir, saved)
+    replace_node!(ir, a, b)
+    SU.get_canonical_expr!(ir, idx)
+
+    substitute = IRSubstituter{false}(ir, Dict(b => c))
+    @test isequal(substitute(exp(saved)), exp(sin(c)))
+    @test isempty(ir.non_canonical_idxs)
+
+    direct = IRSubstituter{false}(ir, Dict(c => log(saved)))
+    @test isequal(direct(c), log(sin(b)))
+    nested = IRSubstituter{false}(ir, Dict(c => sqrt(saved)))
+    @test isequal(nested(cos(c)), cos(sqrt(sin(b))))
+    @test isempty(ir.non_canonical_idxs)
+end
