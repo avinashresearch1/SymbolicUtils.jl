@@ -267,12 +267,84 @@ expand(x, _...) = x
 
 ## Rational Polynomial form with Div
 
+_is_neg_number(x) = x isa Real && x < 0
+
+_can_negate_coeff(x) = true
+_can_negate_coeff(x::Base.BitSigned) = x != typemin(typeof(x))
+_can_negate_coeff(x::Unsigned) = iszero(x)
+_can_negate_coeff(x::Rational) = _can_negate_coeff(numerator(x))
+_can_negate_coeff(x::Complex) = _can_negate_coeff(real(x)) && _can_negate_coeff(imag(x))
+
+function _has_negatable_lead(x::BasicSymbolic)
+    if isconst(x)
+        coeff = unwrap_const(x)
+        return _is_neg_number(coeff) && _can_negate_coeff(coeff)
+    elseif ismul(x)
+        return _is_neg_number(x.coeff) && _can_negate_coeff(x.coeff)
+    elseif isadd(x)
+        coeffs = values(x.dict)
+        negative = _is_neg_number(x.coeff) || (iszero(x.coeff) && all(_is_neg_number, coeffs))
+        return negative && _can_negate_coeff(x.coeff) && all(_can_negate_coeff, coeffs)
+    end
+    return false
+end
+
+function _negate_fraction_sign(x::BasicSymbolic{T}) where {T}
+    md = metadata(x)
+    if md !== nothing && ispow(x)
+        # Keep the tagged power as a factor so the product cannot discard its metadata.
+        return Mul{T}(-1, ACDict{T}(x => 1); type = symtype(x), shape = shape(x))
+    end
+    result = -x
+    return md === nothing || !iscall(result) ? result : metadata(result, md)
+end
+
+function _canon_fraction_signs(num, den)
+    num = canon_sign(num)
+    den = canon_sign(den)
+    # Only flip if BOTH are negative
+    if _has_negatable_lead(num) && _has_negatable_lead(den)
+        return _negate_fraction_sign(num), _negate_fraction_sign(den)
+    end
+    return num, den
+end
+
+function canon_sign(expr::BasicSymbolic{T}) where {T}
+    if isdiv(expr)
+        num, den = _canon_fraction_signs(expr.num, expr.den)
+        num === expr.num && den === expr.den && return expr
+        return maketerm(typeof(expr), /, (num, den), metadata(expr); type = symtype(expr))
+    elseif ismul(expr)
+        original = arguments(expr)
+        args = map(canon_sign, original)
+        nneg = count(_has_negatable_lead, args)
+        if nneg >= 2 && (iseven(nneg) || _can_negate_coeff(expr.coeff))
+            args = map(a -> _has_negatable_lead(a) ? _negate_fraction_sign(a) : a, args)
+            isodd(nneg) && push!(args, Const{T}(-1))
+        elseif all(i -> args[i] === original[i], eachindex(original))
+            return expr
+        end
+        return maketerm(typeof(expr), *, args, metadata(expr); type = symtype(expr))
+    elseif ispow(expr)
+        base, exp = arguments(expr)
+        normalized = canon_sign(base)
+        exponent = unwrap_const(exp)
+        flip = exponent isa Integer && _has_negatable_lead(normalized)
+        flip && (normalized = _negate_fraction_sign(normalized))
+        normalized === base && return expr
+        power = maketerm(typeof(expr), ^, (normalized, exp), metadata(expr); type = symtype(expr))
+        return flip && isodd(exponent) ? _negate_fraction_sign(power) : power
+    end
+    return expr
+end
+
 function simplify_div(d::T)::T where {T <: BasicSymbolic}
     isdiv(d) || return d
     d.simplified && return d
     num, den = simplify_div(d.num, d.den)
     isequal(num, d) && return d
-    return simplify_fractions(num) / simplify_fractions(den)
+    num, den = _canon_fraction_signs(simplify_fractions(num), simplify_fractions(den))
+    return num / den
 end
 
 function canonicalize_coeffs!(coeffs::Vector{PolyCoeffT})

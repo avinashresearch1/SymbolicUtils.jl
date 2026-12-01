@@ -15,6 +15,65 @@ include("utils.jl")
     @test repr(simplify(simplify_fractions(cos(x)/sin(x) + sin(x)/cos(x)))) == "2 / sin(2x)"
 end
 
+@testset "fraction sign normalization" begin
+    @syms w::Real x::Real y::Real z::Real
+    evaluate(expr, values) = unwrap_const(substitute(expr, values))
+    values = Dict(w => 3, x => 3, y => 5, z => 2)
+
+    for (expr, expected, value) in (
+        ((x - 1) / (y - 2), (1 - x) / (2 - y), 2 // 3),
+        ((x - 1) * (y - 2) / (z + 1), (1 - x) * (2 - y) / (z + 1), 2),
+        ((x - 1)^2 / (y + 1), (1 - x)^2 / (y + 1), 2 // 3),
+        ((x - 1)^3 / (y + 1), -(1 - x)^3 / (y + 1), 4 // 3),
+        ((-x) / (-1 - y * z), x / (1 + y * z), 3 // 11),
+        ((x - 1) * (y - 1) * (z - 1) / (w + 1), -((1 - x) * (1 - y) * (1 - z)) / (w + 1), 2),
+    )
+        result = simplify_fractions(expr)
+        @test isequal(result, expected)
+        @test evaluate(result, values) == value
+    end
+
+    for (expr, value) in (
+        ((x + im) / (y + 1), (3 + im) / 6),
+        (im * x / y, 3im / 5),
+        ((-x + im * y) / (y + 1), (-3 + 5im) / 6),
+    )
+        @test evaluate(simplify_fractions(expr), values) == value
+    end
+    @test evaluate(simplify((x + im) / (y + 1)), values) == (3 + im) / 6
+
+    m = typemin(Int)
+    exact_values = Dict(k => big(v) // 1 for (k, v) in values)
+    for (expr, value) in (
+        ((m * x - 1) / (y - 2), (big(m) * 3 - 1) // 3),
+        ((m + x) / (m + y), (big(m) + 3) // (big(m) + 5)),
+        ((m + x) * (y - 2) / (z + 1), big(m) + 3),
+        ((m + x)^2 / (y + 1), (big(m) + 3)^2 // 6),
+        (m * (x - 1) * (y - 1) * (z - 1) / (w + 1), 2 * big(m)),
+    )
+        @test evaluate(simplify_fractions(expr), exact_values) == value
+    end
+    rational_expr = ((m // 3) + x) / (y - 2)
+    @test evaluate(SymbolicUtils.canon_sign(rational_expr), exact_values) == (big(m) + 9) // 9
+
+    for (expr, expected) in (
+        ((1 + x) * z, (1 + x) * z),
+        ((x - 1) * (z - 2), (1 - x) * (2 - z)),
+        ((1 + x)^2, (1 + x)^2),
+        ((x - 1)^2, (1 - x)^2),
+    )
+        tagged = setmetadata(expr, Val{:fraction_sign}, :keep)
+        num = first(arguments(simplify_fractions(tagged / y)))
+        @test isequal(num, expected)
+        @test getmetadata(num, Val{:fraction_sign}, nothing) === :keep
+    end
+
+    tagged = setmetadata((x - 1)^3, Val{:fraction_sign}, :keep)
+    odd_num = first(arguments(simplify_fractions(tagged / y)))
+    power = only(filter(SymbolicUtils.ispow, arguments(odd_num)))
+    @test getmetadata(power, Val{:fraction_sign}, nothing) === :keep
+end
+
 @testset "expand" begin
     @syms a b c d
 
