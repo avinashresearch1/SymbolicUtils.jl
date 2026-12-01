@@ -402,6 +402,16 @@ struct CustomLoweringToken
     value
 end
 (cs::Code.CodegenState)(token::CustomLoweringToken) = cs(token.value)
+SymbolicUtils.unwrap(::CustomLoweringToken) = 23
+
+struct ReindexOnUnwrap
+    elems::Vector{Any}
+    index::Int
+end
+function SymbolicUtils.unwrap(w::ReindexOnUnwrap)
+    w.elems[2] = AtIndex(w.index, 7)
+    return 3
+end
 
 @testset "normal codegen dispatch with or without tables" begin
     primitive = Code.SpawnFetch{Code.Multithreaded}([], +)
@@ -416,9 +426,28 @@ end
             @test !uses_tables(ex)
             @test call(ex, Vector{Any}(undef, 20), pv) == fill(pv[1], 20)
         end
+        ex = build(Any[CustomLoweringToken(p[1]); ones(19)]; rewrites)
+        @test call(ex, zeros(20), pv) == [pv[1]; ones(19)]
         @test_throws MethodError build(Any[other_variant; ones(19)]; rewrites)
         @test_throws MethodError build(Any[SU.Const{SafeReal}(8); ones(19)]; rewrites)
     end
+end
+
+@testset "indices reflect ordered lowering" begin
+    for rewrites in (without_tables(), with_tables())
+        elems = Any[fill(p[1], 20)...]
+        elems[1] = ReindexOnUnwrap(elems, 21)
+        ex = build(elems; rewrites)
+        res = call(ex, fill(-1.0, 21), pv)
+        @test res[2] == -1
+        @test res[21] == 7
+    end
+
+    elems = Any[ones(20)...]
+    elems[1] = ReindexOnUnwrap(elems, 1)
+    ex = build(elems; rewrites = with_tables())
+    @test !uses_tables(ex)
+    @test call(ex, zeros(20), pv)[1:2] == [7, 0]
 end
 
 @testset "constants are unwrapped once" begin

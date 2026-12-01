@@ -2101,17 +2101,16 @@ function setarray_value(
 end
 
 """
-    setarray_indices(elems)
+    setarray_indices(indices)
 
-Return the indices of a `SetArray` eligible for constant tables, with the range they
-span if it is contiguous. Reordering requires distinct integer indices.
+Return the captured `SetArray` indices in a form suitable for constant tables,
+with the range they span if it is contiguous. Reordering requires distinct integers.
 """
-function setarray_indices(elems)
-    length(elems) >= SCALAR_WRITE_TABLES_MIN || return nothing
+function setarray_indices(indices)
+    length(indices) >= SCALAR_WRITE_TABLES_MIN || return nothing
     idxs = Int[]
     seen = Set{Int}()
-    for (i, elem) in enumerate(elems)
-        idx = elem isa AtIndex ? elem.i : i
+    for idx in indices
         idx isa Int || return nothing
         idx in seen && return nothing
         push!(seen, idx)
@@ -2125,14 +2124,14 @@ end
 function (cs::CodegenState)(ex::SetArray)
     arr = cs(ex.arr)::Symbol
     elems = ex.elems
-    # Indices are checked before code is generated for any element. Elements
-    # that can only be iterated once are left to be generated one by one.
+    # Elements that can only be iterated once are left to be generated one by one.
     # Custom arrays may also compute or reuse elements as they are read.
-    tabled = scalar_write_tables(cs) && elems isa Union{Array, Tuple} ?
-        setarray_indices(elems) : nothing
+    tabled = scalar_write_tables(cs) && elems isa Union{Array, Tuple} &&
+        length(elems) >= SCALAR_WRITE_TABLES_MIN
+    idxs = Any[]
     values = Any[]
-    if tabled === nothing
-        idxs = Any[]
+    span = nothing
+    if !tabled
         for (i, elem) in enumerate(elems)
             if elem isa AtIndex
                 push!(idxs, cs(elem.i))
@@ -2143,19 +2142,29 @@ function (cs::CodegenState)(ex::SetArray)
             end
         end
         isconst = falses(length(idxs))
-        span = nothing
     else
         # Lower each value before inspecting the next, since nested lowering can unwrap
-        # other values as well.
-        idxs, span = tabled
+        # other values as well. Capture the index with its value before advancing.
         isconst = Bool[]
         methods = Dict{DataType, Method}()
         fallback = which(Tuple{CodegenState, Any})
         symbolic = which(Tuple{CodegenState, BasicSymbolic})
-        for elem in elems
+        for (i, elem) in enumerate(elems)
+            if elem isa AtIndex
+                idx, _ = setarray_value(cs, elem.i, methods, fallback, symbolic)
+                push!(idxs, idx)
+            else
+                push!(idxs, i)
+            end
             value, constant = setarray_value(cs, elem isa AtIndex ? elem.elem : elem, methods, fallback, symbolic)
             push!(values, value)
             push!(isconst, constant)
+        end
+        indices = setarray_indices(idxs)
+        if indices === nothing
+            fill!(isconst, false)
+        else
+            idxs, span = indices
         end
     end
 
