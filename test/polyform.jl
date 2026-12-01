@@ -50,6 +50,7 @@ end
         ((m + x) * (y - 2) / (z + 1), big(m) + 3),
         ((m + x)^2 / (y + 1), (big(m) + 3)^2 // 6),
         (m * (x - 1) * (y - 1) * (z - 1) / (w + 1), 2 * big(m)),
+        (m * (x - 1)^3 / (w + 1), 2 * big(m)),
     )
         @test evaluate(simplify_fractions(expr), exact_values) == value
     end
@@ -72,6 +73,13 @@ end
     odd_num = first(arguments(simplify_fractions(tagged / y)))
     power = only(filter(SymbolicUtils.ispow, arguments(odd_num)))
     @test getmetadata(power, Val{:fraction_sign}, nothing) === :keep
+    base = 1 - x
+    @test isequal(simplify_fractions(odd_num * base / base^2), -(base^2))
+
+    tagged_fraction = setmetadata((x - 1) / (y - 2), Val{:fraction_sign}, :keep)
+    result = simplify_fractions(tagged_fraction)
+    @test isequal(result, (1 - x) / (2 - y))
+    @test getmetadata(result, Val{:fraction_sign}, nothing) === :keep
 end
 
 @testset "expand" begin

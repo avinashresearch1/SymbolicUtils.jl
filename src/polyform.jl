@@ -315,10 +315,12 @@ function canon_sign(expr::BasicSymbolic{T}) where {T}
         num === expr.num && den === expr.den && return expr
         return maketerm(typeof(expr), /, (num, den), metadata(expr); type = symtype(expr))
     elseif ismul(expr)
+        # An odd power can move a minus sign into the product's coefficient.
+        _can_negate_coeff(expr.coeff) || return expr
         original = arguments(expr)
         args = map(canon_sign, original)
         nneg = count(_has_negatable_lead, args)
-        if nneg >= 2 && (iseven(nneg) || _can_negate_coeff(expr.coeff))
+        if nneg >= 2
             args = map(a -> _has_negatable_lead(a) ? _negate_fraction_sign(a) : a, args)
             isodd(nneg) && push!(args, Const{T}(-1))
         elseif all(i -> args[i] === original[i], eachindex(original))
@@ -344,7 +346,7 @@ function simplify_div(d::T)::T where {T <: BasicSymbolic}
     num, den = simplify_div(d.num, d.den)
     isequal(num, d) && return d
     num, den = _canon_fraction_signs(simplify_fractions(num), simplify_fractions(den))
-    return num / den
+    return maketerm(typeof(d), /, (num, den), metadata(d); type = symtype(d))
 end
 
 function canonicalize_coeffs!(coeffs::Vector{PolyCoeffT})
@@ -523,7 +525,7 @@ function quick_cancel(d::BasicSymbolic{T})::BasicSymbolic{T} where {T}
     elseif op === (/)
         num, den = arguments(d)
         num, den = quick_cancel(num, den)
-        return Div{T}(num, den, false; type = symtype(d))
+        return Div{T}(num, den, false; type = symtype(d), metadata = metadata(d))
     else
         return d
     end
