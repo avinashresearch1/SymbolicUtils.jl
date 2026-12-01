@@ -14,6 +14,32 @@ import SymbolicUtils.BasicSymbolicImpl as BSImpl
 
 test_repr(a, b) = @test repr(Base.remove_linenums!(a)) == repr(Base.remove_linenums!(b))
 
+@testset "Numeric literals in generated blocks" begin
+    @syms x t literal_return(t)
+    ir = IRStructure{SymReal}()
+    for value in (2, 2.5, 2.5f0)
+        literal = Const{SymReal}(value)
+        @test eval(Code.fast_toexpr(literal, ir, Dict())) === value
+        @test eval(Code.fast_toexpr(Let([x ← 3], literal), ir, Dict())) === value
+        f = eval(Code.fast_toexpr(Func([], [], literal), ir, Dict()))
+        @test Base.invokelatest(f) === value
+        f = eval(Code.fast_toexpr(Func([x ← literal], [], x), ir, Dict()))
+        @test Base.invokelatest(f) === value
+        f = eval(Code.fast_toexpr(Func([], [x ← literal], x), ir, Dict()))
+        @test Base.invokelatest(f) === value
+    end
+    literal = Const{SymReal}(2)
+    f = eval(Code.fast_toexpr(Func([], [], Let([x ← literal, t ← 3], literal, false)), ir, Dict()))
+    @test Base.invokelatest(f) === 2
+    calls = Ref(0)
+    binding = x ← LiteralExpr(:(($calls)[] += 1))
+    @test eval(Code.fast_toexpr(Let([binding], literal, false), ir, Dict())) === 2
+    @test calls[] == 1
+    f = eval(Code.fast_toexpr(Func([], [], literal_return(t) ← 2), ir, Dict()))
+    f = Base.invokelatest(f)
+    @test Base.invokelatest(f, 0) === 2
+end
+
 @testset "Code" begin
     @syms a b c d e p q t x(t) y(t) z(t)
     ir = IRStructure{SymReal}()

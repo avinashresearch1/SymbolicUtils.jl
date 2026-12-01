@@ -299,10 +299,19 @@ function fast_toexpr(sym::BasicSymbolic{T}, rewrites::Dict{Any, Any}) where {T}
     return fast_toexpr(sym, ir, rewrites)
 end
 
+function codegen_block_value!(cs::CodegenState, @nospecialize(expr))
+    value = cs(expr)
+    # Inlining a literal does not emit a statement to serve as the block's result.
+    if value isa Number
+        push!(cs.block.args, value)
+    end
+    return
+end
+
 function fast_toexpr(sym, ir::IRStructure{T}, rewrites::Dict{Any, Any}) where {T}
     expr = block = Expr(:block)
     state = CodegenState(expr, block, ir, rewrites)
-    state(sym)
+    codegen_block_value!(state, sym)
     return expr
 end
 
@@ -314,6 +323,10 @@ function fast_toexpr(sym::CodegenPrimitive, ir::IRStructure{T}, rewrites::Dict{A
     state = CodegenState(expr, block, ir, rewrites)
     lhs = state(sym)
     if !(lhs isa Symbol)
+        if lhs isa Number && !isempty(expr.args)
+            push!(expr.args, lhs)
+            return expr
+        end
         return lhs
     end
     for line in expr.args
@@ -340,7 +353,7 @@ In case the code generation process here requires the results of other symbolic 
 it should call `cs` to obtain them. For example, if it requires the generated code for
 `arguments(expr)[1]`, it should call `cs(arguments(expr)[1])` to obtain it. This will return
 a `Symbol` indicating the identifier in the generated code which is assigned the requested
-value.
+value, or the literal itself for an inlined numeric constant.
 
 This function is allowed to non-destructively mutate `cs.ir`. All information present in
 `cs.ir` upon entry to this function should be present when it returns. The function may
@@ -954,7 +967,7 @@ function (cs::CodegenState)(expr::Assignment)
     lhs = manual_dispatch_toexpr(expr.lhs, NameState(cs.rewrites))
     if Meta.isexpr(lhs, :call)
         scs, bm = enter_scope(cs)
-        scs(expr.rhs)
+        codegen_block_value!(scs, expr.rhs)
         rhs = exit_scope!(scs, bm)
     else
         rhs = cs(expr.rhs)
@@ -994,7 +1007,7 @@ function (cs::CodegenState{T})(l::Let) where {T}
         bindings = exit_scope!(scs, bm)
 
         scs, bm = enter_scope(cs)
-        scs(l.body)
+        codegen_block_value!(scs, l.body)
         body = exit_scope!(scs, bm)
         result = Expr(:let, bindings, body)
         return declare!(cs, get_misc_identifier(cs), result)
@@ -1035,7 +1048,7 @@ function (cs::CodegenState{T})(fn::Func) where {T}
     end
 
     scs, bm = enter_scope(cs)
-    scs(Let(dargs, fn.body, false))
+    codegen_block_value!(scs, Let(dargs, fn.body, false))
     body = exit_scope!(scs, bm)
 
     fn_args = Expr(:tuple)
@@ -1044,7 +1057,7 @@ function (cs::CodegenState{T})(fn::Func) where {T}
         for asg in fn.kwargs
             lhs = manual_dispatch_toexpr(asg.lhs, NameState(cs.rewrites))
             asg_cs, bm = enter_scope(cs)
-            asg_cs(asg.rhs)
+            codegen_block_value!(asg_cs, asg.rhs)
             rhs = exit_scope!(asg_cs, bm)
             push!(fn_kws.args, Expr(:kw, lhs, rhs))
         end
@@ -1056,7 +1069,7 @@ function (cs::CodegenState{T})(fn::Func) where {T}
             push!(fn_args.args, cs.rewrites[arg]::Symbol)
         elseif arg isa Assignment
             asg_cs, bm = enter_scope(cs)
-            asg_cs(arg.rhs)
+            codegen_block_value!(asg_cs, arg.rhs)
             rhs = exit_scope!(asg_cs, bm)
             lhs = manual_dispatch_toexpr(arg.lhs, NameState(cs.rewrites))
             push!(fn_args.args, Expr(:(=), lhs, rhs))
