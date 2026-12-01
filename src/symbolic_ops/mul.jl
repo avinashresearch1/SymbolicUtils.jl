@@ -148,6 +148,54 @@ _split_arrterm_scalar_coeff(::Type{T}, ex) where {T} = one_of_vartype(T), Const{
 
 _has_const_key(dict) = any(isconst, keys(dict))
 
+const _ExactRadicalCoeff = Union{Rat, Complex{<:Rat}}
+
+_mul_radical_coeff(a, b) = a * b
+function _mul_radical_coeff(a::T, b::T) where {T <: Base.BitInteger}
+    result, overflow = Base.mul_with_overflow(a, b)
+    return overflow ? big(a) * b : result
+end
+
+function _mul_radical_coeff(a::_ExactRadicalCoeff, b::_ExactRadicalCoeff)
+    isone(b)::Bool && return a * b
+    result = _widen_coeff(a) * _widen_coeff(b)
+    R = promote_type(typeof(a), typeof(b))
+    return _fits_in(R, result) ? convert(R, result) : result
+end
+
+function _has_radical_factor(x)
+    x isa BasicSymbolic || return false
+    @match x begin
+        BSImpl.AddMul(; variant, dict) => variant == AddMulVariant.MUL && _has_const_key(dict)
+        BSImpl.Div(; num, den) => _has_radical_factor(num) || _has_radical_factor(den)
+        _ => _is_const_radical(x)
+    end
+end
+
+_mul_worker_coeff(a, b, exact::Bool) = exact ? _mul_radical_coeff(a, b) : a * b
+
+_add_radical_exponents(a, b) = a + b
+function _add_radical_exponents(a::Rat, b::Rat)
+    result = _widen_coeff(a) + _widen_coeff(b)
+    R = promote_type(typeof(a), typeof(b))
+    return _fits_in(R, result) ? convert(R, result) : result
+end
+function _add_radical_exponents(a::Rational{Int}, b::Rational{Int})
+    try
+        return a + b
+    catch err
+        err isa OverflowError || rethrow()
+        return _narrow(_widen_coeff(a) + _widen_coeff(b))
+    end
+end
+
+function _accumulate_mul_exponent!(dict, key, @nospecialize(exp))
+    isconst(key) || return _accumulate!(dict, key, exp)
+    previous = get(dict, key, nothing)
+    dict[key] = previous === nothing ? exp : _add_radical_exponents(previous, exp)
+    return dict
+end
+
 """
     _normalize_radicals!(::Type{T}, coeff, dict)
 
@@ -174,13 +222,20 @@ function _normalize_radicals!(::Type{T}, @nospecialize(coeff), dict) where {T}
     exponents = Dict{Integer, Rational}()
     while !isempty(pending)
         n, e = pop!(pending)
-        c, r, f = _radical_parts(n, e)
-        coeff *= c
+        parts = _radical_parts(n, e)
+        if parts === nothing
+            # A whole exponent obtained from rational powers still needs rational lowering.
+            exponent = e isa Integer ? e // 1 : e
+            _accumulate!(dict, _literal_pow_term(T, n, exponent, Real), 1)
+            continue
+        end
+        c, r, f = parts
+        coeff = _mul_radical_coeff(coeff, c)
         isone(r)::Bool && continue
         previous = pop!(exponents, r, nothing)
         if previous !== nothing
             delete!(radicands, previous)
-            push!(pending, (r, f + previous))
+            push!(pending, (r, _add_radical_exponents(f, previous)))
             continue
         end
         other = pop!(radicands, f, nothing)
@@ -198,25 +253,25 @@ function _normalize_radicals!(::Type{T}, @nospecialize(coeff), dict) where {T}
     return coeff
 end
 
-function _mul_worker!(::Type{T}, num_coeff, den_coeff, num_dict, den_dict, term) where {T}
+function _mul_worker!(::Type{T}, num_coeff, den_coeff, num_dict, den_dict, term, exact::Bool) where {T}
     @nospecialize term
     if term isa BasicSymbolic{T}
         @match term begin
-            BSImpl.Const(; val) => (num_coeff[] *= val)
+            BSImpl.Const(; val) => (num_coeff[] = _mul_worker_coeff(num_coeff[], val, exact))
             BSImpl.AddMul(; coeff, dict, variant) && if variant == AddMulVariant.MUL end => begin
-                num_coeff[] *= coeff
+                num_coeff[] = _mul_worker_coeff(num_coeff[], coeff, exact)
                 for (k, v) in dict
-                    _accumulate!(num_dict, k, v)
+                    _accumulate_mul_exponent!(num_dict, k, v)
                 end
             end
             BSImpl.Term(; f, args) && if f === (^) && isconst(args[2]) && (!isconst(args[1]) ||
-                    _is_radical_base(unwrap_const(args[1])) && _is_radical_exp(unwrap_const(args[2]))) end => begin
+                    _is_normalized_radical(unwrap_const(args[1]), unwrap_const(args[2]))) end => begin
                 base, exp = args
-                _accumulate!(num_dict, base, unwrap_const(exp))
+                _accumulate_mul_exponent!(num_dict, base, unwrap_const(exp))
             end
             BSImpl.Div(; num, den) => begin
-                _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, num)
-                _mul_worker!(T, den_coeff, num_coeff, den_dict, num_dict, den)
+                _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, num, exact)
+                _mul_worker!(T, den_coeff, num_coeff, den_dict, num_dict, den, exact)
             end
             x => begin
                 _accumulate!(num_dict, x, 1)
@@ -228,7 +283,7 @@ function _mul_worker!(::Type{T}, num_coeff, den_coeff, num_dict, den_dict, term)
         base = BSImpl.Term{T}(identity, ArgsT{T}((Const{T}(term),)); type = Real, shape = ShapeVecT())
         _accumulate!(num_dict, base, 1)
     else
-        num_coeff[] *= term
+        num_coeff[] = _mul_worker_coeff(num_coeff[], term, exact)
     end
     return nothing
 end
@@ -289,6 +344,8 @@ function (mwb::MulWorkerBuffer{T})(terms) where {T}
     # is a scalar or array.
     type::TypeT = safe_eltype(symtype(Const{T}(first(terms))))
 
+    # Determine the coefficient arithmetic before folding any factors, regardless of order.
+    exact = any(_has_radical_factor ∘ unwrap, terms)
     for term in terms
         term = unwrap(term)
         if _is_array_of_symbolics(term)
@@ -298,7 +355,7 @@ function (mwb::MulWorkerBuffer{T})(terms) where {T}
         type = promote_symtype(*, type, symtype(term))
         if is_array_shape(sh)
             coeff, arrterm = _split_arrterm_scalar_coeff(T, term)
-            _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, coeff)
+            _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, coeff, exact)
             if iscall(arrterm) && operation(arrterm) === (*)
                 append!(arrterms, arguments(arrterm))
             else
@@ -306,12 +363,12 @@ function (mwb::MulWorkerBuffer{T})(terms) where {T}
             end
             continue
         end
-        _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, term)
+        _mul_worker!(T, num_coeff, den_coeff, num_dict, den_dict, term, exact)
     end
     # Numeric radicals are never zero, so they always move to the numerator.
     if _has_const_key(num_dict) || _has_const_key(den_dict)
         for (k, v) in den_dict
-            isconst(k) && _accumulate!(num_dict, k, -v)
+            isconst(k) && _accumulate_mul_exponent!(num_dict, k, _negate_radical_exp(v))
         end
         filter!(kvp -> !isconst(kvp[1]), den_dict)
         num_coeff[] = _normalize_radicals!(T, num_coeff[], num_dict)

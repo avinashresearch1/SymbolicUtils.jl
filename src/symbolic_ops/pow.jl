@@ -77,6 +77,7 @@ _exact_coeff_pow(coeff, b) = coeff ^ b
 Write `n ^ e`, for a positive integer `n` and an integer or rational `e`, as `c * r ^ f`
 and return `(c, r, f)`, where `0 <= f < 1` and `r` has no `denominator(f)`-th power
 factor that `_split_perfect_power` finds. `r` is `1` when the power is rational.
+Return `nothing` if the whole power would require an excessively large coefficient.
 """
 function _radical_parts(@nospecialize(n::Integer), @nospecialize(e::Union{Integer, Rational}))
     # split out the common case by hand; everything else is a dynamic dispatch
@@ -84,10 +85,23 @@ function _radical_parts(@nospecialize(n::Integer), @nospecialize(e::Union{Intege
     return _radical_parts_kernel(n, e)
 end
 
+const MAX_RADICAL_COEFFICIENT_BITS = 1 << 20
+
 function _radical_parts_kernel(n::Integer, e::Union{Integer, Rational})
-    k = floor(Int, e)
-    f = e - k
-    c = iszero(k) ? one(n) : k > 0 ? big(n) ^ k : 1 // big(n) ^ (-k)
+    isone(n) && return 1, 1, 0
+    isfinite(e) || return nothing
+    q = denominator(e)
+    k, remainder = fldmod(numerator(e), q)
+    f = remainder // q
+    c = one(n)
+    if !iszero(k)
+        # Bound the materialized power before narrowing k or allocating its coefficient.
+        bits = ndigits(n; base = 2)
+        limit = max(1, MAX_RADICAL_COEFFICIENT_BITS ÷ bits)
+        -limit <= k <= limit || return nothing
+        power = big(n) ^ Int(abs(k))
+        c = k > 0 ? power : 1 // power
+    end
     iszero(f) && return _narrow(c), 1, f
     s, r = _split_perfect_power(n, denominator(f))
     isone(s) || (c *= big(s) ^ numerator(f))
@@ -96,11 +110,23 @@ end
 
 _is_radical_base(@nospecialize(n)) = n isa Integer && !(n isa Bool) && (n > 0)::Bool
 _is_radical_exp(@nospecialize(e)) = e isa Rational && !(isone(denominator(e)))::Bool
+_is_normalized_radical(@nospecialize(n), @nospecialize(e)) =
+    _is_radical_base(n) && _is_radical_exp(e) && (0 < e < 1)::Bool
+
+_can_negate_radical_exp(e) = true
+function _can_negate_radical_exp(e::Union{Base.BitInteger, Rational{<:Base.BitInteger}})
+    n = numerator(e)
+    return !(n isa Unsigned || n == typemin(typeof(n)))
+end
+_negate_radical_exp(e) = _can_negate_radical_exp(e) ? -e : -_widen_coeff(e)
+
+function _literal_pow_term(::Type{T}, @nospecialize(n), @nospecialize(e), type::TypeT) where {T}
+    return BSImpl.Term{T}(^, ArgsT{T}((Const{T}(n), Const{T}(e))); type)
+end
 
 # The canonical form of `n ^ e`: a rational coefficient times `r ^ f` with `0 < f < 1`.
-function _const_radical(::Type{T}, n::Integer, e::Rational, type::TypeT) where {T}
-    @nospecialize n e
-    c, r, f = _radical_parts(n, e)
+function _const_radical(::Type{T}, parts, type::TypeT) where {T}
+    c, r, f = parts
     isone(r)::Bool && return Const{T}(c)
     base = Const{T}(r)
     isone(c)::Bool && return BSImpl.Term{T}(^, ArgsT{T}((base, Const{T}(f))); type)
@@ -110,24 +136,28 @@ end
 function _is_const_radical(x::BasicSymbolic)
     @match x begin
         BSImpl.Term(; f, args) => f === (^) && isconst(args[1]) && isconst(args[2]) &&
-            _is_radical_base(unwrap_const(args[1])) && _is_radical_exp(unwrap_const(args[2]))
+            _is_normalized_radical(unwrap_const(args[1]), unwrap_const(args[2]))
         _ => false
     end
 end
 function _inv_const_radical(x::BasicSymbolic{T}) where {T}
-    return (arguments(x)[1] ^ (-unwrap_const(arguments(x)[2])))::BasicSymbolic{T}
+    base, exp = arguments(x)
+    return (base ^ _negate_radical_exp(unwrap_const(exp)))::BasicSymbolic{T}
 end
 
 # An integer or rational to a non-integer rational power stays exact.
 function _const_pow(::Type{T}, n::Union{Integer, Rational}, b::Rational, type::TypeT) where {T}
     @nospecialize n b
     iszero(n)::Bool && return Const{T}((b > 0)::Bool ? 0 : n ^ b)
+    isone(n)::Bool && return one_of_vartype(T)
     # a negative base is left unevaluated rather than throwing a `DomainError`
-    (n < 0)::Bool && return BSImpl.Term{T}(^, ArgsT{T}((Const{T}(n), Const{T}(b))); type)
-    n isa Integer && return _const_radical(T, n, b, type)
-    num = _const_radical(T, numerator(n), b, type)
-    den = _const_radical(T, denominator(n), -b, type)
-    return mul_worker(T, (num, den))::BasicSymbolic{T}
+    (n < 0)::Bool && return _literal_pow_term(T, n, b, type)
+    num = _radical_parts(numerator(n), b)
+    num === nothing && return _literal_pow_term(T, n, b, type)
+    n isa Integer && return _const_radical(T, num, type)
+    den = _radical_parts(denominator(n), _negate_radical_exp(b))
+    den === nothing && return _literal_pow_term(T, n, b, type)
+    return mul_worker(T, (_const_radical(T, num, type), _const_radical(T, den, type)))::BasicSymbolic{T}
 end
 
 function _const_root(::Type{T}, f, @nospecialize(n)) where {T}
@@ -186,6 +216,7 @@ function ^(a::BasicSymbolic{T}, b::Union{AbstractArray{<:Number}, Number, BasicS
         isone(b) && return Const{T}(a)
     end
     if b isa Real && b < 0
+        _can_negate_radical_exp(b) || return BSImpl.Term{T}(^, ArgsT{T}((a, Const{T}(b))); type)
         return Div{T}(1, a ^ (-b), false; type)::BasicSymbolic{T}
     end
     if b isa Number
@@ -195,7 +226,15 @@ function ^(a::BasicSymbolic{T}, b::Union{AbstractArray{<:Number}, Number, BasicS
             BSImpl.Term(; f, args) && if f === (^) && isconst(args[2]) && symtype(args[2]) <: Number &&
                     (safe_isinteger(b) || b isa Real && (p = unwrap_const(args[2]); p isa Real && (0 < p <= 1)::Bool)) end => begin
                 base, exp = args
-                exp = unwrap_const(exp) * b
+                exp = unwrap_const(exp)
+                if isconst(base) && _is_radical_exp(exp)
+                    n = unwrap_const(base)
+                    _is_normalized_radical(n, exp) || return BSImpl.Term{T}(^, ArgsT{T}((a, Const{T}(b))); type)
+                    exp = _mul_radical_coeff(exp, b)
+                    exp isa Rational && return _const_pow(T, n, exp, type)
+                else
+                    exp *= b
+                end
                 exp isa Rational && isone(denominator(exp))::Bool && (exp = numerator(exp))
                 return Const{T}(base ^ exp)
             end

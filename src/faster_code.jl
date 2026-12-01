@@ -1264,7 +1264,7 @@ function codegen_function!(op::typeof(^), cs::CodegenState{T}, expr::BasicSymbol
                 if _isone(val)
                     return codegen!(cs, expr_idx, base_sym)
                 end
-                if _isone(-val)
+                if (val == -1)::Bool
                     return codegen!(cs, expr_idx, Expr(:call, inv, base_sym))
                 end
                 if use_literal_pow(cs.rewrites)

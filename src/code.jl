@@ -660,18 +660,18 @@ const USE_LITERAL_POW_KEY = :use_literal_pow
 @inline use_literal_pow(rewrites::Dict{Any, Any}) = get(rewrites, USE_LITERAL_POW_KEY, true)::Bool
 
 function function_to_expr(op::typeof(^), O::BasicSymbolic{T}, st) where {T}
-    base, exp = arguments(O)
-    base = toexpr(base, st)
+    symbolic_base, exp = arguments(O)
+    base = toexpr(symbolic_base, st)
     @match exp begin
         BSImpl.Const(; val) => begin
             if val isa Real
                 if _isone(val)
                     return toexpr(base, st)
                 end
-                if _isone(-val)
+                if (val == -1)::Bool
                     return Expr(:call, inv, base)
                 end
-                if (val < 0)::Bool
+                if (val < 0)::Bool && !(val isa Rational && SymbolicUtils.isconst(symbolic_base)) && SymbolicUtils._can_negate_radical_exp(val)
                     val = -val
                     base = Expr(:call, inv, base)
                 end

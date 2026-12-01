@@ -230,12 +230,12 @@ function Div{T}(n, d, simplified; type = promote_symtype(/, symtype(n), symtype(
         BSImpl.AddMul(; coeff, dict, variant, type = dtype, shape = dshape) && if variant == AddMulVariant.MUL && _has_const_key(dict) end => begin
             inv = one_of_vartype(T)
             for (k, v) in dict
-                isconst(k) && (inv *= k ^ (-v))
+                isconst(k) && (inv *= k ^ _negate_radical_exp(v))
             end
             rest = Mul{T}(coeff, filter(kvp -> !isconst(kvp[1]), dict); type = dtype, shape = dshape)
             return Div{T}(n * inv, rest, simplified; type, kw...)
         end
-        BSImpl.Const(; val) && if _is_const_radical(n) end => begin
+        BSImpl.Const(; val) && if val isa Rat && _is_const_radical(n) end => begin
             return Const{T}(n * safe_div(1, val))
         end
         _ => nothing
@@ -276,8 +276,15 @@ function Div{T}(n, d, simplified; type = promote_symtype(/, symtype(n), symtype(
             n = Const{T}(c1)
             d = Mul{T}(c2, dict, ; type, shape)
         end
-        (BSImpl.AddMul(; coeff, dict, type, shape, variant), BSImpl.Const(; val)) && if variant == AddMulVariant.MUL end => begin
-            return Mul{T}(safe_div(coeff, val), dict, ; type, shape)
+        (BSImpl.AddMul(; coeff, dict, type, shape, variant), BSImpl.Const(; val)) &&
+            if variant == AddMulVariant.MUL && (val isa Rat || !_has_const_key(dict)) end => begin
+            c = try
+                safe_div(coeff, val)
+            catch err
+                err isa OverflowError && coeff isa Rat && val isa Rat && _has_const_key(dict) || rethrow()
+                _widen_coeff(coeff) // _widen_coeff(val)
+            end
+            return Mul{T}(c, dict, ; type, shape)
         end
         (BSImpl.AddMul(; coeff = c1, dict = d1, type = t1, shape = sh1, variant = v1),
             BSImpl.AddMul(; coeff = c2, dict = d2, type = t2, shape = sh2, variant = v2)) &&
