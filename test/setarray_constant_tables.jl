@@ -343,13 +343,11 @@ end
     buf = fill(NaN, 40)
     call(ex, buf, pv)
     @test buf == [i % 9 == 0 ? pv[mod1(i, 8)] + 1 : i % 2 == 0 ? 7 : 0.5 * i for i in 1:40]
-    allocated = Code.fast_toexpr(Code.with_allocator(zeros, lit), IRStructure{SymReal}(), Dict{Any, Any}())
+    allocated = Code.fast_toexpr(
+        Func([p], [], MakeTuple((Code.with_allocator(zeros, lit),))), IRStructure{SymReal}(), Dict{Any, Any}()
+    )
     @test uses_tables(allocated)
-    @test eval(quote
-        let p = $pv
-            $allocated
-        end
-    end) == buf
+    @test only(call(allocated, pv)) == buf
     # Every element is evaluated before the first write, so the output may alias an input.
     @syms q[1:40]::Real
     iipq = SU.Term{SymReal}(
