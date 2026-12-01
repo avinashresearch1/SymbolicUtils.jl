@@ -101,3 +101,7 @@ SymbolicUtils.Code.get_rewrites
 SymbolicUtils.Code.supports_with_allocator
 SymbolicUtils.Code.with_allocator
 ```
+
+```@docs
+SymbolicUtils.Code.SCALAR_WRITE_TABLES_KEY
+```

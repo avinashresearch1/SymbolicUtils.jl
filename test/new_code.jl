@@ -1259,17 +1259,17 @@ end
 
     # Single value, array of CartesianIndex (1D)
     buf = zeros(Int, 5)
-    Code.fill_constant_at!(buf, 42, [CartesianIndex(1), CartesianIndex(3), CartesianIndex(5)], true, Code.ConvertToEltype())
+    Code.fill_constant_at!(buf, 42, [CartesianIndex(1), CartesianIndex(3), CartesianIndex(5)], Val(true), Code.ConvertToEltype())
     @test buf == [42, 0, 42, 0, 42]
 
     # Single value, array of CartesianIndex (2D)
     buf2d = zeros(Int, 3, 3)
-    Code.fill_constant_at!(buf2d, -1, [CartesianIndex(1, 1), CartesianIndex(2, 2), CartesianIndex(3, 3)], true, Code.ConvertToEltype())
+    Code.fill_constant_at!(buf2d, -1, [CartesianIndex(1, 1), CartesianIndex(2, 2), CartesianIndex(3, 3)], Val(true), Code.ConvertToEltype())
     @test buf2d == [-1 0 0; 0 -1 0; 0 0 -1]
 
     # Empty index array is a no-op
     buf = zeros(Int, 3)
-    Code.fill_constant_at!(buf, 99, CartesianIndex{1}[], true, Code.ConvertToEltype())
+    Code.fill_constant_at!(buf, 99, CartesianIndex{1}[], Val(true), Code.ConvertToEltype())
     @test buf == [0, 0, 0]
 end
 

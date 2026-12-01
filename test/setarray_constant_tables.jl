@@ -11,6 +11,7 @@ import SymbolicUtils as SU
 
 build(elems; inbounds = false, rewrites = Dict{Any, Any}()) =
     Code.fast_toexpr(Func([out, p], [], SetArray(inbounds, out, elems, true)), IRStructure{SymReal}(), rewrites)
+with_tables() = Dict{Any, Any}(Code.SCALAR_WRITE_TABLES_KEY => true)
 without_tables() = Dict{Any, Any}(Code.SCALAR_WRITE_TABLES_KEY => false)
 call(ex, args...) = Base.invokelatest(eval(ex), args...)
 uses_tables(ex) = occursin(r"fill_constant_span!|fill_constant_runs!|fill_constant_at!|set_constants!", string(ex))
@@ -29,6 +30,10 @@ function indexed_assignments(ex)
 end
 
 pv = collect(1.0:8.0)
+
+if VERSION >= v"1.11"
+    @test Base.ispublic(Code, :SCALAR_WRITE_TABLES_KEY)
+end
 
 @testset "dense fill" begin
     # Mostly zeros, a constant repeating in consecutive and in scattered positions,
@@ -50,7 +55,7 @@ pv = collect(1.0:8.0)
         i == 1 ? pv[1] * pv[2] : i == 30 ? pv[3] + pv[4] : i == 60 ? pv[8] : elems[i] for i in 1:60
     ]
 
-    ex = build(elems)
+    ex = build(elems; rewrites = with_tables())
     str = string(ex)
     @test occursin("fill_constant_span!", str)
     @test occursin("fill_constant_runs!", str)
@@ -87,17 +92,17 @@ end
 @testset "generated code does not grow with the number of constants" begin
     nexprs(ex) = ex isa Expr ? 1 + sum(nexprs, ex.args; init = 0) : 0
     size_with(n, rewrites) = nexprs(build(Any[i == 1 ? p[1] : 0 for i in 1:n]; rewrites))
-    @test size_with(1024, Dict{Any, Any}()) == size_with(32, Dict{Any, Any}())
-    @test size_with(1024, without_tables()) > 10 * size_with(1024, Dict{Any, Any}())
+    @test size_with(1024, with_tables()) == size_with(32, with_tables())
+    @test size_with(1024, without_tables()) > 10 * size_with(1024, with_tables())
 end
 
 @testset "constants keep their identity" begin
     # Equal is not identical: `NaN` payloads and the precision of a `BigFloat`.
     nans = Any[reinterpret(Float64, 0x7ff8000000000000 | UInt64(i)) for i in 1:20]
-    res = call(build(nans), zeros(60), pv)
+    res = call(build(nans; rewrites = with_tables()), zeros(60), pv)
     @test reinterpret.(UInt64, res[1:20]) == [0x7ff8000000000000 | UInt64(i) for i in 1:20]
     bigs = Any[BigFloat(1; precision = 64 + i) for i in 1:20]
-    ex = build(bigs)
+    ex = build(bigs; rewrites = with_tables())
     @test uses_tables(ex)
     res = call(ex, Vector{Any}(undef, 60), pv)
     @test [precision(res[i]) for i in 1:20] == 65:84
@@ -115,7 +120,7 @@ Base.setindex!(v::LoggingVector, x, i::Int) = (push!(v.log, (i, x)); x)
 @testset "outputs other than `Array`" begin
     # One write per element, with the value as it is, for an array with its own `setindex!`.
     elems = Any[i == 1 ? 1.5 : 0 for i in 1:40]
-    ex = build(elems)
+    ex = build(elems; rewrites = with_tables())
     @test uses_tables(ex)
     lv = LoggingVector(Tuple{Int, Any}[])
     call(ex, lv, pv)
@@ -124,20 +129,20 @@ Base.setindex!(v::LoggingVector, x, i::Int) = (push!(v.log, (i, x)); x)
 
     # A structured matrix rejects a zero on its diagonal, even if a one follows.
     id = Any[x for x in vec(Matrix{Int}(I, 5, 5))]
-    ex = build(id)
+    ex = build(id; rewrites = with_tables())
     @test uses_tables(ex)
     @test call(ex, UnitUpperTriangular(zeros(Int, 5, 5)), pv) == I
 
     # A sparse vector stores what it is assigned, so no element is written twice.
     sp = Any[i == 1 ? 0 : 1 for i in 1:40]
-    @test nnz(call(build(sp), spzeros(Int, 40), pv)) == nnz(call(build(sp; rewrites = without_tables()), spzeros(Int, 40), pv))
+    @test nnz(call(build(sp; rewrites = with_tables()), spzeros(Int, 40), pv)) == nnz(call(build(sp; rewrites = without_tables()), spzeros(Int, 40), pv))
 
     # Not an array at all.
-    d = call(build(Any[2 for _ in 1:20]), Dict{Int, Int}(), pv)
+    d = call(build(Any[2 for _ in 1:20]; rewrites = with_tables()), Dict{Int, Int}(), pv)
     @test d == Dict(i => 2 for i in 1:20)
 
     # Linear indices of a matrix.
-    M = call(build(Any[i % 7 == 0 ? p[1] : i % 3 for i in 1:60]), fill(NaN, 6, 10), pv)
+    M = call(build(Any[i % 7 == 0 ? p[1] : i % 3 for i in 1:60]; rewrites = with_tables()), fill(NaN, 6, 10), pv)
     @test vec(M) == [i % 7 == 0 ? pv[1] : i % 3 for i in 1:60]
 end
 
@@ -147,7 +152,7 @@ end
     for i in 1:40
         expected[2i] = isodd(i) ? 3.5 : pv[mod1(i, 8)]
     end
-    ex = build(elems)
+    ex = build(elems; rewrites = with_tables())
     @test uses_tables(ex)
     # Nothing outside the listed indices is written.
     @test call(ex, zeros(80), pv) == expected
@@ -157,21 +162,22 @@ end
 @testset "not applied" begin
     # Fewer constants than `SCALAR_WRITE_TABLES_MIN`.
     few = Any[i <= Code.SCALAR_WRITE_TABLES_MIN - 1 ? 1.0 : p[1] for i in 1:20]
-    @test !uses_tables(build(few))
+    @test !uses_tables(build(few; rewrites = with_tables()))
     # A repeated index: the later write wins, so the writes cannot be reordered.
     dup = Any[AtIndex(i, 1.0) for i in 1:20]
     push!(dup, AtIndex(3, p[2]))
     push!(dup, AtIndex(3, 9.0))
-    ex = build(dup)
+    ex = build(dup; rewrites = with_tables())
     @test !uses_tables(ex)
     @test call(ex, zeros(60), pv)[1:20] == [i == 3 ? 9.0 : 1.0 for i in 1:20]
     # A symbolic index.
     @syms k::Int
     sym = Any[AtIndex(i, 1.0) for i in 1:20]
     push!(sym, AtIndex(k, 2.0))
-    @test !uses_tables(Code.fast_toexpr(Func([out, p, k], [], SetArray(false, out, sym, true)), IRStructure{SymReal}(), Dict{Any, Any}()))
+    @test !uses_tables(Code.fast_toexpr(Func([out, p, k], [], SetArray(false, out, sym, true)), IRStructure{SymReal}(), with_tables()))
     # A hook on the left-hand sides has to see every write.
-    hook = Dict{Any, Any}(Code.LHS_HOOK_KEY => (cs, i, lhs) -> lhs)
+    hook = with_tables()
+    hook[Code.LHS_HOOK_KEY] = (cs, i, lhs) -> lhs
     hooked = build(Any[1.0 for _ in 1:20]; rewrites = hook)
     @test !uses_tables(hooked)
     @test indexed_assignments(hooked) == 20
@@ -188,7 +194,7 @@ SymbolicUtils.unwrap(w::Union{InnerWrapper, OuterWrapper}) = w.value
 
 @testset "wrapped constants" begin
     elems = Any[OuterWrapper(InnerWrapper(3)) for _ in 1:20]
-    ex = build(elems)
+    ex = build(elems; rewrites = with_tables())
     @test uses_tables(ex)
     res = call(ex, Vector{Any}(undef, 60), pv)
     ref = call(build(elems; rewrites = without_tables()), Vector{Any}(undef, 60), pv)
@@ -205,24 +211,24 @@ Base.getindex(v::CountedReads, i::Int) = (v.reads[i] += 1; v.elems[i])
 
 @testset "elements given as an iterator" begin
     # An iterator that can only be consumed once is generated element by element.
-    ex = build(Iterators.Stateful(Any[i == 2 ? p[1] : 3.0 for i in 1:20]))
+    ex = build(Iterators.Stateful(Any[i == 2 ? p[1] : 3.0 for i in 1:20]); rewrites = with_tables())
     @test !uses_tables(ex)
     @test call(ex, zeros(60), pv)[1:20] == [i == 2 ? pv[1] : 3.0 for i in 1:20]
     # Any other array is read once per element.
     counted = CountedReads(Any[i == 2 ? p[1] : 3.0 for i in 1:20], zeros(Int, 20))
-    ex = build(counted)
+    ex = build(counted; rewrites = with_tables())
     @test uses_tables(ex) && all(==(1), counted.reads)
     @test call(ex, zeros(60), pv)[1:20] == [i == 2 ? pv[1] : 3.0 for i in 1:20]
-    @test uses_tables(build(Tuple(Any[i == 2 ? p[1] : 3.0 for i in 1:20])))
+    @test uses_tables(build(Tuple(Any[i == 2 ? p[1] : 3.0 for i in 1:20]); rewrites = with_tables()))
 end
 
 @testset "bounds" begin
     elems = Any[i == 1 ? p[1] : 0.5 * (i % 3) for i in 1:40]
-    ex = build(elems)
+    ex = build(elems; rewrites = with_tables())
     @test uses_tables(ex)
     @test_throws BoundsError call(ex, zeros(39), pv)
     @test length(call(ex, zeros(40), pv)) == 40
-    inb = build(elems; inbounds = true)
+    inb = build(elems; inbounds = true, rewrites = with_tables())
     @test uses_tables(inb)
     @test call(inb, zeros(40), pv) == call(ex, zeros(40), pv)
 end
@@ -231,7 +237,7 @@ end
     # Every element is evaluated before the first write.
     @syms q[1:40]::Real
     elems = Any[i == 40 ? q[1] + q[2] : 4.0 for i in 1:40]
-    ex = Code.fast_toexpr(Func([q], [], SetArray(false, q, elems, true)), IRStructure{SymReal}(), Dict{Any, Any}())
+    ex = Code.fast_toexpr(Func([q], [], SetArray(false, q, elems, true)), IRStructure{SymReal}(), with_tables())
     @test uses_tables(ex)
     v = collect(1.0:40.0)
     @test call(ex, v) === v
@@ -246,6 +252,8 @@ end
     call(build(elems; rewrites = without_tables()), view(parent, ones(Int, 20)), pv)
     @test parent[1] == 2.0
     call(build(elems), view(parent, ones(Int, 20)), pv)
+    @test parent[1] == 2.0
+    call(build(elems; rewrites = with_tables()), view(parent, ones(Int, 20)), pv)
     @test parent[1] == pv[1]
 end
 
@@ -253,26 +261,26 @@ end
     @test Code.consecutive_runs(Int[]) == UnitRange{Int}[]
     @test Code.consecutive_runs([1, 2, 3, 7, 9, 10]) == [1:3, 7:7, 9:10]
     buf = zeros(Int, 10)
-    Code.fill_constant_runs!(buf, 2.0, [2:3, 9:10], false, Code.KeepValue())
+    Code.fill_constant_runs!(buf, 2.0, [2:3, 9:10], Val(false), Code.KeepValue())
     @test buf == [0, 2, 2, 0, 0, 0, 0, 0, 2, 2]
     # An `Array` is filled over the whole span, anything else only where the value goes.
-    Code.fill_constant_span!(buf, 5, 1:10, [1:2], false, Code.KeepValue())
+    Code.fill_constant_span!(buf, 5, 1:10, [1:2], Val(false), Code.KeepValue())
     @test all(==(5), buf)
     vw = view(buf, :)
-    Code.fill_constant_span!(vw, 6, 1:10, [1:2], false, Code.KeepValue())
+    Code.fill_constant_span!(vw, 6, 1:10, [1:2], Val(false), Code.KeepValue())
     @test buf == [6; 6; fill(5, 8)]
-    @test_throws BoundsError Code.fill_constant_span!(buf, 2, 1:11, [1:11], false, Code.KeepValue())
-    @test_throws BoundsError Code.fill_constant_runs!(buf, 2.0, [9:11], false, Code.KeepValue())
-    @test_throws BoundsError Code.fill_constant_at!(buf, 2.0, [0], false, Code.KeepValue())
-    @test_throws BoundsError Code.set_constants!(buf, [1, 2], [1, 11], false, Code.KeepValue())
-    @test_throws InexactError Code.set_constants!(buf, [1.5], [1], false, Code.KeepValue())
+    @test_throws BoundsError Code.fill_constant_span!(buf, 2, 1:11, [1:11], Val(false), Code.KeepValue())
+    @test_throws BoundsError Code.fill_constant_runs!(buf, 2.0, [9:11], Val(false), Code.KeepValue())
+    @test_throws BoundsError Code.fill_constant_at!(buf, 2.0, [0], Val(false), Code.KeepValue())
+    @test_throws BoundsError Code.set_constants!(buf, [1, 2], [1, 11], Val(false), Code.KeepValue())
+    @test_throws InexactError Code.set_constants!(buf, [1.5], [1], Val(false), Code.KeepValue())
     # Converting to a given type, and `CartesianIndex` indices.
     M = zeros(Float32, 2, 3)
-    Code.fill_constant_at!(M, 1, [CartesianIndex(1, 2), CartesianIndex(2, 3)], true, Code.ConvertToEltype())
-    Code.set_constants!(M, [7, 8], [CartesianIndex(2, 1), CartesianIndex(1, 3)], true, Code.ConvertToEltype())
+    Code.fill_constant_at!(M, 1, [CartesianIndex(1, 2), CartesianIndex(2, 3)], Val(true), Code.ConvertToEltype())
+    Code.set_constants!(M, [7, 8], [CartesianIndex(2, 1), CartesianIndex(1, 3)], Val(true), Code.ConvertToEltype())
     @test M == Float32[0 1 8; 7 0 1]
     big = Vector{BigFloat}(undef, 2)
-    Code.fill_constant_at!(big, 1, [1, 2], false, Code.ConvertToEltype())
+    Code.fill_constant_at!(big, 1, [1, 2], Val(false), Code.ConvertToEltype())
     @test big[1] == big[2] == 1 && big[1] !== big[2]
 end
 
@@ -296,11 +304,14 @@ end
         Any[SU.Const{SymReal}(reshape([entry(i, j)], 1, 1)) for (i, j) in nz]
     )
     maker = SU.ArrayMaker{SymReal}(regions, vals)
-    ex = Code.fast_toexpr(Func([mout, p], [], Code.with_allocator(iip, maker)), IRStructure{SymReal}(), Dict{Any, Any}())
+    ex = Code.fast_toexpr(Func([mout, p], [], Code.with_allocator(iip, maker)), IRStructure{SymReal}(), with_tables())
     str = string(ex)
     @test occursin("fill_constant_at!", str) && occursin("set_constants!", str)
     expected = [j == 8 ? 0.0 : entryv(i, j) for i in 1:6, j in 1:8]
     @test call(ex, fill(NaN, 6, 8), pv) == expected
+    allocated = Code.fast_toexpr(Func([p], [], maker), IRStructure{SymReal}(), Dict{Any, Any}())
+    @test occursin("set_constants!", string(allocated))
+    @test call(allocated, pv) == expected
     # Only the non-constant values are left to the batches, in the order of the memory.
     ndynamic = count(((i, j),) -> (i + j) % 5 == 0, nz)
     calls = batch_calls(ex)
@@ -327,11 +338,18 @@ end
     )
     elems = [i % 9 == 0 ? p[mod1(i, 8)] + 1 : i % 2 == 0 ? 7 : 0.5 * i for i in 1:40]
     lit = SU.Const{SymReal}(elems)
-    ex = Code.fast_toexpr(Func([lout, p], [], Code.with_allocator(iip, lit)), IRStructure{SymReal}(), Dict{Any, Any}())
+    ex = Code.fast_toexpr(Func([lout, p], [], Code.with_allocator(iip, lit)), IRStructure{SymReal}(), with_tables())
     @test occursin("fill_constant_at!", string(ex)) && occursin("set_constants!", string(ex))
     buf = fill(NaN, 40)
     call(ex, buf, pv)
     @test buf == [i % 9 == 0 ? pv[mod1(i, 8)] + 1 : i % 2 == 0 ? 7 : 0.5 * i for i in 1:40]
+    allocated = Code.fast_toexpr(Code.with_allocator(zeros, lit), IRStructure{SymReal}(), Dict{Any, Any}())
+    @test uses_tables(allocated)
+    @test eval(quote
+        let p = $pv
+            $allocated
+        end
+    end) == buf
     # Every element is evaluated before the first write, so the output may alias an input.
     @syms q[1:40]::Real
     iipq = SU.Term{SymReal}(
@@ -339,7 +357,7 @@ end
         type = SU.FnType{Tuple, Any, Returns{Any}}, shape = SU.ShapeVecT()
     )
     rev = SU.Const{SymReal}([i <= 20 ? q[41 - i] : 3 for i in 1:40])
-    ex = Code.fast_toexpr(Func([q], [], Code.with_allocator(iipq, rev)), IRStructure{SymReal}(), Dict{Any, Any}())
+    ex = Code.fast_toexpr(Func([q], [], Code.with_allocator(iipq, rev)), IRStructure{SymReal}(), with_tables())
     v = collect(1.0:40.0)
     call(ex, v)
     @test v == [i <= 20 ? 41.0 - i : 3.0 for i in 1:40]
@@ -354,13 +372,23 @@ struct CountedSymbolic <: Number
 end
 SymbolicUtils.unwrap(w::CountedSymbolic) = (UNWRAP_COUNT[] += 1; w.value)
 
+mutable struct TerminalNumber <: Number
+    calls::Int
+end
+SymbolicUtils.unwrap(w::TerminalNumber) = ((w.calls += 1) == 1 ? w : 23)
+
+mutable struct TerminalObject
+    calls::Int
+end
+SymbolicUtils.unwrap(w::TerminalObject) = ((w.calls += 1) == 1 ? w : "unwrapped twice")
+
 @testset "constants are unwrapped once" begin
     UNWRAP_COUNT[] = 0
-    ex = build(Any[CountedUnwrap() for _ in 1:20])
+    ex = build(Any[CountedUnwrap() for _ in 1:20]; rewrites = with_tables())
     @test uses_tables(ex) && UNWRAP_COUNT[] == 20
     @test call(ex, zeros(Int, 60), pv)[1:20] == 1:20
     # Also when there are too few constants for tables, with them on or off.
-    for rewrites in (Dict{Any, Any}(), without_tables())
+    for rewrites in (with_tables(), without_tables())
         UNWRAP_COUNT[] = 0
         ex = build(Any[i <= 3 ? CountedUnwrap() : p[1] + i for i in 1:40]; rewrites)
         @test !uses_tables(ex) && UNWRAP_COUNT[] == 3
@@ -368,9 +396,20 @@ SymbolicUtils.unwrap(w::CountedSymbolic) = (UNWRAP_COUNT[] += 1; w.value)
     end
     # A wrapper around something symbolic among enough constants for tables.
     UNWRAP_COUNT[] = 0
-    ex = build(Any[i == 1 ? CountedSymbolic(p[1]) : 2.5 for i in 1:40])
+    ex = build(Any[i == 1 ? CountedSymbolic(p[1]) : 2.5 for i in 1:40]; rewrites = with_tables())
     @test uses_tables(ex) && UNWRAP_COUNT[] == 1
     @test call(ex, zeros(60), pv)[1:40] == [i == 1 ? pv[1] : 2.5 for i in 1:40]
+
+    number = TerminalNumber(0)
+    obj = TerminalObject(0)
+    below = build(Any[number; fill(p[1], 19)]; rewrites = with_tables())
+    above = build(Any[obj; ones(19)]; rewrites = with_tables())
+    @test !uses_tables(below)
+    @test uses_tables(above)
+    @test call(below, Vector{Any}(undef, 20), pv)[1] === number
+    @test call(above, Vector{Any}(undef, 20), pv)[1] === obj
+    @test number.calls == 1
+    @test obj.calls == 1
 end
 
 @testset "ArrayMaker and array_literal: what tables must not change" begin
@@ -392,7 +431,7 @@ end
     elems = [i % 4 == 0 ? p[mod1(i, 8)] + 0 : SU.Const{SymReal}(i % 3 == 0 ? 2.5 : 4) for i in 1:70]
     expected = [i % 4 == 0 ? pv[mod1(i, 8)] : i % 3 == 0 ? 2.5 : 4.0 for i in 1:70]
     for build_ in (lit, maker)
-        ex = build_(elems)
+        ex = build_(elems; rewrites = with_tables())
         @test uses_tables(ex)
         buf = fill(NaN, 70); call(ex, buf, pv)
         @test buf == expected
@@ -404,7 +443,7 @@ end
 
     # A constant is written as it is: negating this one gives one.
     wrap = [i == 1 ? SU.Const{SymReal}(UInt8(255)) : i == 2 ? SU.Const{SymReal}(1) : p[mod1(i, 8)] + 0 for i in 1:20]
-    for build_ in (lit, maker), rewrites in (Dict{Any, Any}(), off())
+    for build_ in (lit, maker), rewrites in (with_tables(), off())
         buf = zeros(70); call(build_(wrap; rewrites), buf, pv)
         @test buf[1] == 255 && buf[2] == 1
     end
@@ -417,7 +456,7 @@ end
     )
     ex = Code.fast_toexpr(
         Func([q], [], Code.with_allocator(iipq, SU.Const{SymReal}([i == 70 ? q[1] + 0 : i == 1 ? q[70] + 0 : 42 for i in 1:70]))),
-        IRStructure{SymReal}(), Dict{Any, Any}()
+        IRStructure{SymReal}(), with_tables()
     )
     v = collect(1.0:70.0); call(ex, v)
     @test v[1] == 70 && v[70] == 1 && all(==(42), v[2:69])
@@ -431,9 +470,10 @@ end
 
     # A hook on the left-hand sides sees every value of an `array_literal`.
     seen = Ref(0)
-    hook = Dict{Any, Any}(Code.LHS_HOOK_KEY => (cs, i, lhs) -> (seen[] += 1; lhs))
+    hook = with_tables()
+    hook[Code.LHS_HOOK_KEY] = (cs, i, lhs) -> (seen[] += 1; lhs)
     consts = [i == 1 ? p[1] + 0 : 2.5 for i in 1:40]
-    @test uses_tables(lit(consts))
+    @test uses_tables(lit(consts; rewrites = with_tables()))
     hooked = lit(consts; rewrites = hook)
     @test !uses_tables(hooked) && seen[] >= 2
 
@@ -443,4 +483,15 @@ end
     parent = [0.0]
     call(lit(shared; rewrites = off()), view(parent, ones(Int, 20)), pv)
     @test parent[1] == 2
+    call(lit(shared), view(parent, ones(Int, 20)), pv)
+    @test parent[1] == 2
+
+    shared = [i == 2 ? p[1] + 0 : 2 for i in 1:20]
+    call(maker(shared), view(parent, ones(Int, 20)), pv)
+    @test parent[1] == 2
+    signs = [isodd(i) ? -1 : 1 for i in 1:20]
+    for rewrites in (Dict{Any, Any}(), off())
+        call(maker(signs; rewrites), view(parent, ones(Int, 20)), pv)
+        @test parent[1] == -1
+    end
 end

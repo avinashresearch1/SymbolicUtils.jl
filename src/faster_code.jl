@@ -1002,21 +1002,32 @@ function codegen_function!(::Type{ArrayMaker{T}}, cs::CodegenState{T}, expr::Bas
         eltype_expr : nothing
     one_expr = Expr(:call, one, eltype_expr)
     negone_expr = Expr(:call, :(-), one_expr)
+    tables = scalar_write_tables(cs, unwrap_const(_allocator) === zeros)
 
     function materialize_scalar_writes()
         scalar_regions = collect(keys(scalar_idxs))
         idxs = CartesianIndex{D}[CartesianIndex{D}(Tuple(map(first, region))) for region in scalar_regions]
-        # The regions are distinct, so the order of the writes is free: write in the
-        # order of the memory of an `Array`.
-        order = sortperm(idxs)
-        idxs = idxs[order]
-        tables = scalar_write_tables(cs)
+        order = if tables
+            # The regions are distinct, so the order of the writes is free: write in the
+            # order of the memory of an `Array`.
+            sortperm(idxs)
+        else
+            eachindex(idxs)
+        end
         values = Any[]
         isconst = Bool[]
-        for region in view(scalar_regions, order)
-            _val = scalar_idxs[region]
+        value_idxs = CartesianIndex{D}[]
+        one_idxs = CartesianIndex{D}[]
+        negone_idxs = CartesianIndex{D}[]
+        for k in order
+            idx = idxs[k]
+            _val = scalar_idxs[scalar_regions[k]]
             if _val === 1 || _val === -1
                 # Evaluated once for all the indices it is written to.
+                if !tables
+                    push!(_val === 1 ? one_idxs : negone_idxs, idx)
+                    continue
+                end
                 push!(values, _val === 1 ? one_expr : negone_expr)
                 push!(isconst, true)
             elseif _val isa ScalarConstant
@@ -1027,9 +1038,15 @@ function codegen_function!(::Type{ArrayMaker{T}}, cs::CodegenState{T}, expr::Bas
                 push!(values, _val)
                 push!(isconst, tables && _val isa Number)
             end
+            push!(value_idxs, idx)
         end
-        emit_scalar_writes!(
-            cs, output_buffer, idxs, values, isconst;
+        # Preserve the existing order of the sign groups on caller-provided storage.
+        for (value, sign_idxs) in ((one_expr, one_idxs), (negone_expr, negone_idxs))
+            isempty(sign_idxs) && continue
+            declare!(cs, :_, Expr(:call, fill_constant_at!, output_buffer, value, sign_idxs, Val(true), KeepValue()))
+        end
+        return emit_scalar_writes!(
+            cs, output_buffer, value_idxs, values, isconst;
             inbounds = true, convert_to = eltype_expr
         )
     end
@@ -1043,7 +1060,7 @@ function codegen_function!(::Type{ArrayMaker{T}}, cs::CodegenState{T}, expr::Bas
             BSImpl.Const(; val) => val
             _ => nothing
         end
-        (const_val isa Number && scalar_write_tables(cs)) || return cs(node)
+        (const_val isa Number && tables) || return cs(node)
         return ScalarConstant(const_val)
     end
 
@@ -1199,7 +1216,7 @@ function codegen_function!(
     eltype_expr = declare!(cs, get_misc_identifier(cs), Expr(:call, eltype, output_buffer))
     cart_idxs = CartesianIndices(Tuple(sh::ShapeVecT))
     idxs = vec(collect(cart_idxs))
-    tables = scalar_write_tables(cs)
+    tables = scalar_write_tables(cs, unwrap_const(_allocator) === zeros)
     values = Any[]
     isconst = Bool[]
     for arg_idx in Iterators.drop(args_idxs, 1)
@@ -1609,7 +1626,7 @@ function (cs::CodegenState)(arr::AbstractArray)
     if uarr !== arr
         return cs(uarr)
     end
-    return cs(MakeArray(arr, typeof(arr)))
+    return codegen_unwrapped(cs, arr)
 end
 
 function (cs::CodegenState)(arr::Union{SparseVector, SparseMatrixCSC})
@@ -1621,8 +1638,14 @@ function (cs::CodegenState)(@nospecialize(thing))
     if uthing !== thing
         return cs(uthing)
     end
-    return declare!(cs, get_misc_identifier(cs), thing)
+    return codegen_unwrapped(cs, thing)
 end
+
+codegen_unwrapped(cs::CodegenState{T}, expr::BasicSymbolic{T}) where {T} = cs(expr)
+codegen_unwrapped(cs::CodegenState, expr::CodegenPrimitive) = cs(expr)
+codegen_unwrapped(cs::CodegenState, arr::Union{SparseVector, SparseMatrixCSC}) = cs(arr)
+codegen_unwrapped(cs::CodegenState, arr::AbstractArray) = cs(MakeArray(arr, typeof(arr)))
+codegen_unwrapped(cs::CodegenState, @nospecialize(thing)) = declare!(cs, get_misc_identifier(cs), thing)
 
 function (cs::CodegenState)(expr::BasicSymbolic{T})::Symbol where {T}
     idx = populate_ir!(cs.ir, expr)
@@ -1760,13 +1783,14 @@ end
 """
 Key in `CodegenState.rewrites` that controls whether constants among the scalar writes of
 a `SetArray`, of the single-element regions of an `ArrayMaker` and of `array_literal` are
-written from tables instead of like the other values (default `true`). See
-[`emit_scalar_writes!`](@ref).
+written from tables instead of like the other values. The default is `true` for
+`ArrayMaker` and `array_literal` when the allocator is `zeros`, and `false` for
+`SetArray` and other allocators.
 
-The constants are written before the other values, and equal constants together, instead
-of in the order of the elements. The result only differs for an output in which distinct
-indices share storage, such as a `view` with a repeated index. Which writes have happened
-when one of them throws differs as well.
+Set this key to `true` when distinct indices of the destination have disjoint storage.
+Tables write constants before the other values and group equal constants together.
+This can change the result for a `view` with repeated indices and which writes
+have completed if a write throws.
 """
 const SCALAR_WRITE_TABLES_KEY = :scalar_write_tables
 
@@ -1778,8 +1802,8 @@ end
 
 # Whether constants may be taken out of the order of the writes and out of the sight of a
 # hook on the left-hand sides.
-function scalar_write_tables(cs::CodegenState)
-    return get(cs.rewrites, SCALAR_WRITE_TABLES_KEY, true)::Bool &&
+function scalar_write_tables(cs::CodegenState, default::Bool = false)
+    return get(cs.rewrites, SCALAR_WRITE_TABLES_KEY, default)::Bool &&
         get(cs.rewrites, LHS_HOOK_KEY, nothing) === nothing
 end
 
@@ -1825,8 +1849,8 @@ matrix rejects some values at some indices and a sparse array allocates.
 """
 @noinline function fill_constant_span!(
         buffer::Array, value, span::UnitRange{Int}, runs::Vector{UnitRange{Int}},
-        inbounds::Bool, conversion
-    )
+        ::Val{inbounds}, conversion
+    ) where {inbounds}
     if inbounds
         @inbounds for i in span
             buffer[i] = scalar_write_value(conversion, buffer, value)
@@ -1840,7 +1864,7 @@ matrix rejects some values at some indices and a sparse array allocates.
 end
 function fill_constant_span!(
         buffer, value, span::UnitRange{Int}, runs::Vector{UnitRange{Int}},
-        inbounds::Bool, conversion
+        inbounds::Val, conversion
     )
     return fill_constant_runs!(buffer, value, runs, inbounds, conversion)
 end
@@ -1850,7 +1874,7 @@ end
 
 Write `value` to the indices of `buffer` in each range of `runs`.
 """
-@noinline function fill_constant_runs!(buffer, value, runs::Vector{UnitRange{Int}}, inbounds::Bool, conversion)
+@noinline function fill_constant_runs!(buffer, value, runs::Vector{UnitRange{Int}}, ::Val{inbounds}, conversion) where {inbounds}
     if inbounds
         for run in runs
             @inbounds for i in run
@@ -1870,7 +1894,7 @@ end
 
 Write `value` to the indices `idxs` of `buffer`.
 """
-@noinline function fill_constant_at!(buffer, value, idxs::Vector, inbounds::Bool, conversion)
+@noinline function fill_constant_at!(buffer, value, idxs::Vector, ::Val{inbounds}, conversion) where {inbounds}
     if inbounds
         @inbounds for i in idxs
             buffer[i] = scalar_write_value(conversion, buffer, value)
@@ -1888,7 +1912,7 @@ end
 
 Write `values[i]` to index `idxs[i]` of `buffer`.
 """
-@noinline function set_constants!(buffer, values::Vector, idxs::Vector, inbounds::Bool, conversion)
+@noinline function set_constants!(buffer, values::Vector, idxs::Vector, ::Val{inbounds}, conversion) where {inbounds}
     if inbounds
         @inbounds for i in eachindex(values, idxs)
             buffer[idxs[i]] = scalar_write_value(conversion, buffer, values[i])
@@ -1975,7 +1999,7 @@ function emit_scalar_writes!(
     tabled = Bool[isconst[k] && (numbers || values[k] isa Expr) for k in eachindex(values)]
     if any(tabled)
         conversion = convert_to === nothing ? KeepValue() : ConvertToEltype()
-        emit_constant_writes!(cs, dest, idxs[tabled], values[tabled], numbers ? span : nothing, inbounds, conversion)
+        emit_constant_writes!(cs, dest, idxs[tabled], values[tabled], numbers ? span : nothing, Val(inbounds), conversion)
     end
     rest = findall(!, tabled)
     if convert_to === nothing
@@ -2008,7 +2032,7 @@ end
 # The writes of the constants `values` to `idxs`, see `emit_scalar_writes!`.
 function emit_constant_writes!(
         cs::CodegenState, dest::Symbol, idxs::Vector{I}, values::Vector{Any},
-        span::Union{Nothing, UnitRange{Int}}, inbounds::Bool, conversion::Union{KeepValue, ConvertToEltype}
+        span::Union{Nothing, UnitRange{Int}}, inbounds::Val, conversion::Union{KeepValue, ConvertToEltype}
     ) where {I}
     by_value = IdDict{Any, Vector{I}}()
     order = Any[]
@@ -2022,7 +2046,7 @@ function emit_constant_writes!(
     background = nothing
     if span !== nothing
         val = argmax(val -> val isa Expr ? 0 : length(by_value[val]), order)
-        vidxs = by_value[val]::Vector{Int}
+        vidxs = by_value[val]
         # Filling the span writes every index of it, so it has to be mostly this constant.
         if !(val isa Expr) && length(vidxs) >= SCALAR_WRITE_RUN_MIN && 2 * length(vidxs) >= length(span)
             background = Some(val)
@@ -2062,18 +2086,16 @@ end
 
 
 """
-    setarray_unwrap(val)
+    setarray_unwrap(cs, val)
 
 The element `val` of a `SetArray` with its wrappers removed, as `cs(val)` removes them.
 """
-function setarray_unwrap(@nospecialize(val))
-    while true
-        unwrapped = unwrap(val)
-        unwrapped === val && break
-        val = unwrapped
-    end
-    return val
+function setarray_unwrap(cs::CodegenState, @nospecialize(val))
+    unwrapped = unwrap(val)
+    return unwrapped === val ? val : setarray_unwrap(cs, unwrapped)
 end
+setarray_unwrap(::CodegenState{T}, val::BasicSymbolic{T}) where {T} = val
+setarray_unwrap(::CodegenState, val::Union{CodegenPrimitive, SparseVector, SparseMatrixCSC}) = val
 
 """
     setarray_constants(cs, elems)
@@ -2100,7 +2122,7 @@ function setarray_constants(cs::CodegenState, elems)
     unwrapped = Any[]
     consts = Any[]
     for elem in elems
-        val = setarray_unwrap(elem isa AtIndex ? elem.elem : elem)
+        val = setarray_unwrap(cs, elem isa AtIndex ? elem.elem : elem)
         push!(unwrapped, val)
         c = unwrap_const(val)
         push!(consts, c isa Number ? c : nothing)
@@ -2146,7 +2168,7 @@ function (cs::CodegenState)(ex::SetArray)
                 push!(values, consts[i])
                 isconst[i] = true
             else
-                push!(values, cs(unwrapped[i])::Symbol)
+                push!(values, codegen_unwrapped(cs, unwrapped[i])::Symbol)
             end
         end
     end

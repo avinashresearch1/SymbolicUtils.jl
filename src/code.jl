@@ -157,6 +157,9 @@ The API for the allocator is relatively simple. It should be a callable acceptin
 `NTuple{N, Int}` indicating the size of the required array, and returning an array of the
 appropriate `eltype` and indicated size. The array should be mutable, allowing `setindex!`.
 
+When distinct indices of the allocated array have disjoint storage, callers can enable
+out-of-order constant writes with [`SCALAR_WRITE_TABLES_KEY`](@ref).
+
 Note that the `eltype` of the array is not provided, and is the responsibility of the
 allocator to identify. This is intentional, since figuring this out ahead of time can be
 prohibitively expensive. For example, to obtain a value representing the `eltype` of an
@@ -1243,13 +1246,9 @@ in an `@inbounds`.
 `return_arr` is a flag which controls whether the generated `begin..end` block
 returns the `arr`. Defaults to `false`, in which case the block returns `nothing`.
 
-The writes are not necessarily made in the order of `elems`: `fast_toexpr` writes
-numeric constants first, from tables, when there are many of them. Distinct indices
-of `arr` must therefore not share storage (as they do in a `view` with a repeated
-index), or which of the values written to a shared element remains is unspecified, as
-is which writes were made if one of them throws. Setting
-`SymbolicUtils.Code.SCALAR_WRITE_TABLES_KEY` to `false` in the rewrites keeps the order
-of `elems`.
+`fast_toexpr` writes in the order of `elems` by default. When distinct indices of
+`arr` have disjoint storage, setting [`SCALAR_WRITE_TABLES_KEY`](@ref) to `true`
+in the rewrites allows numeric constants to be written first from tables.
 """
 SetArray
 
@@ -2351,5 +2350,6 @@ end
 # Helpers that the `codegen_function!` implementer contract documents and requires.
 @public declare!, enter_scope, exit_scope!, rollback!
 @public FUSE_BROADCASTS_KEY, FUSE_UNALIAS_KEY, FUSE_OUTPUT_ELTYPE_KEY, USE_LITERAL_POW_KEY
+@public SCALAR_WRITE_TABLES_KEY
 
 end
