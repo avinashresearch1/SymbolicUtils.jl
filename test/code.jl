@@ -466,6 +466,24 @@ end
     mx = @arrayop (i,) x[i] reduce=max
     expr = toexpr(sum(mx))
     @test eval(quote let x = [-1.0, -2.0, -3.0]; $expr end end) == -6.0
+
+    @syms A[1:2, 1:3]
+    mx = @arrayop (i,) A[i, j] reduce=max
+    expr = toexpr(Func([A], [], Code.with_allocator(Returns(fill(NaN, 2)), mx)))
+    run_max = eval(expr)
+    values = [-7.0 -4.0 -9.0; -6.0 -8.0 -3.0]
+    @test Base.invokelatest(run_max, values) == [-4.0, -3.0]
+    @test Base.invokelatest(run_max, values) == [-4.0, -3.0]
+end
+
+@testset "`@arrayop` preserves inputs named like codegen temporaries" begin
+    @syms x[1:3] A[1:2, 1:3] __arrayop_val
+    pointwise = @arrayop (i,) x[i] + __arrayop_val
+    reduction = @arrayop (i,) A[i, j] + __arrayop_val
+    run_pointwise = eval(toexpr(Func([x, __arrayop_val], [], pointwise)))
+    run_reduction = eval(toexpr(Func([A, __arrayop_val], [], reduction)))
+    @test Base.invokelatest(run_pointwise, [1.0, 2.0, 3.0], 10.0) == [11.0, 12.0, 13.0]
+    @test Base.invokelatest(run_reduction, [1.0 2.0 3.0; 4.0 5.0 6.0], 10.0) == [36.0, 45.0]
 end
 
 @testset "`with_allocator`" begin
@@ -522,11 +540,8 @@ end
                     let _out = $(ones)((3,))
                         var"%_out" = for _1 in 1:1:3
                             begin
-                                __arrayop_val = $(*)($(getindex)(x, _1), $(getindex)(y, _1))
-                                begin
-                                    _out[$(CartesianIndex)(_1)] = __arrayop_val
-                                    nothing
-                                end
+                                _out[$(CartesianIndex)(_1)] = $(*)($(getindex)(x, _1), $(getindex)(y, _1))
+                                nothing
                             end
                         end
                         _out

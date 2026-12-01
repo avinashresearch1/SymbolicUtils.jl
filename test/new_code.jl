@@ -748,6 +748,23 @@ end
     mx = @arrayop (i,) x[i] reduce=max
     expr = Code.fast_toexpr(sum(mx), IRStructure{SymReal}(), Dict())
     @test eval(quote let x = [-1.0, -2.0, -3.0]; $expr end end) == -6.0
+
+    @syms A[1:2, 1:3]
+    mx = @arrayop (i,) A[i, j] reduce=max
+    expr = Code.fast_toexpr(Func([A], [], Code.with_allocator(Returns(fill(NaN, 2)), mx)), IRStructure{SymReal}(), Dict())
+    run_max = eval(expr)
+    values = [-7.0 -4.0 -9.0; -6.0 -8.0 -3.0]
+    @test Base.invokelatest(run_max, values) == [-4.0, -3.0]
+    @test Base.invokelatest(run_max, values) == [-4.0, -3.0]
+end
+
+@testset "`@arrayop` preserves readable inputs named like codegen temporaries" begin
+    @syms A[1:2, 1:3] __accum
+    reduction = @arrayop (i,) A[i, j] + __accum
+    rewrites = Dict{Any, Any}(:readable_variables => true)
+    expr = Code.fast_toexpr(Func([A, __accum], [], reduction), IRStructure{SymReal}(), rewrites)
+    run_reduction = eval(expr)
+    @test Base.invokelatest(run_reduction, [1.0 2.0 3.0; 4.0 5.0 6.0], 10.0) == [36.0, 45.0]
 end
 
 @testset "`with_allocator`" begin
