@@ -10,6 +10,7 @@ it will be the name of the variable, or a function call in which case a function
 variable which has the same name as the function being called. The Sym type, or
 in the case of a function-like Sym, the output type of calling the function
 can be set using the `::T` syntax.
+A variable declared with `::Complex` has symtype `Complex{Real}`.
 
 # Examples:
 
@@ -155,6 +156,9 @@ the expression.
 function sym_from_parse_result(result::ParseDictT, vartype; do_esc = true)::Expr
     n, t, s = result[:name], result[:type], result[:shape]
     T = do_esc ? esc(t) : t
+    T = :(let type = $T
+        type === $Complex ? $(Complex{Real}) : type
+    end)
     s = do_esc ? esc(s) : s
     if result[:isruntime]::Bool
         varname = do_esc ? esc(n) : n

@@ -74,6 +74,23 @@ include("utils.jl")
         @test shape(k) == ShapeVecT([1:2])
         @test k.type == FnType{Tuple, Vector{Int}, Nothing}
     end
+
+    @testset "Complex type defaults" begin
+        ComplexAlias = Complex
+        type_calls = Ref(0)
+        annotation() = (type_calls[] += 1; Complex)
+        @syms z::Complex w::Base.Complex alias::ComplexAlias computed::(annotation()) explicit::ComplexF64 A[1:2]::Complex
+        @test symtype(z) === Complex{Real}
+        @test symtype(w) === Complex{Real}
+        @test symtype(alias) === Complex{Real}
+        @test symtype(computed) === Complex{Real}
+        @test type_calls[] == 1
+        @test symtype(explicit) === ComplexF64
+        @test symtype(A) === Vector{Complex}
+        @test shape(A) == ShapeVecT([1:2])
+        @test symtype(Sym{SymReal}(:direct; type = ComplexF64)) === ComplexF64
+        @test_throws MethodError Sym{SymReal}(:direct; type = Complex)
+    end
 end
 
 @testset "hashing" begin
