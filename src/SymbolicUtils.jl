@@ -30,6 +30,7 @@ import OrderedCollections
 # For ReverseDiffExt
 import ArrayInterface
 import ExproniconLite as EL
+import ScopedValues: ScopedValue
 import TaskLocalValues: TaskLocalValue
 using WeakCacheSets: WeakCacheSet, getkey!
 import MacroTools

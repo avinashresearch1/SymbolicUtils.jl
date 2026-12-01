@@ -64,11 +64,67 @@ struct IRStructure{T}
     after the canonical form is broken.
     """
     non_canonical_idxs::BitSet
-    """
-    Map from each expression removed by [`SymbolicUtils.replace_node!`](@ref) to the index
-    it was replaced at, since the last optimization rule was applied.
-    """
-    replaced::IdDict{BasicSymbolic{T}, Int32}
+end
+
+const IRReplacementRecords = IdDict{Vector, IdDict}
+
+# A copy can carry edits already recorded on its source, even outside the transformer's
+# task scope. Only a task in the scope can record new edits for that scope.
+mutable struct IRReplacementLog
+    const parent::Union{Nothing, IRReplacementLog}
+    records::Union{Nothing, IRReplacementRecords}
+end
+
+const IR_REPLACEMENT_LOG = ScopedValue{Union{Nothing, IRReplacementLog}}(nothing)
+const ACTIVE_IR_REPLACEMENT_LOGS = Base.IdSet{IRReplacementLog}()
+const HAS_ACTIVE_IR_REPLACEMENT_LOGS = Threads.Atomic{Bool}(false)
+const IR_REPLACEMENT_LOCK = ReentrantLock()
+
+function begin_ir_replacements()
+    log = IRReplacementLog(IR_REPLACEMENT_LOG[], IRReplacementRecords())
+    lock(IR_REPLACEMENT_LOCK) do
+        push!(ACTIVE_IR_REPLACEMENT_LOGS, log)
+        HAS_ACTIVE_IR_REPLACEMENT_LOGS[] = true
+    end
+    return log
+end
+
+function take_replacements!(log::IRReplacementLog)
+    return lock(IR_REPLACEMENT_LOCK) do
+        delete!(ACTIVE_IR_REPLACEMENT_LOGS, log)
+        HAS_ACTIVE_IR_REPLACEMENT_LOGS[] = !isempty(ACTIVE_IR_REPLACEMENT_LOGS)
+        records = log.records
+        log.records = nothing
+        return records::IRReplacementRecords
+    end
+end
+
+function copy_ir_replacements!(new_ir::IRStructure, ir::IRStructure)
+    HAS_ACTIVE_IR_REPLACEMENT_LOGS[] || return
+    lock(IR_REPLACEMENT_LOCK) do
+        for log in ACTIVE_IR_REPLACEMENT_LOGS
+            records = log.records::IRReplacementRecords
+            replacements = get(records, ir.symbols, nothing)
+            replacements === nothing || (records[new_ir.symbols] = copy(replacements))
+        end
+    end
+    return nothing
+end
+
+function record_ir_replacement!(ir::IRStructure{T}, old::BasicSymbolic{T}, idx::Int32) where {T}
+    HAS_ACTIVE_IR_REPLACEMENT_LOGS[] || return
+    lock(IR_REPLACEMENT_LOCK) do
+        log = IR_REPLACEMENT_LOG[]
+        while log !== nothing
+            records = log.records
+            if records !== nothing
+                replacements = get!(() -> IdDict{BasicSymbolic{T}, Int32}(), records, ir.symbols)
+                replacements[old] = idx
+            end
+            log = log.parent
+        end
+    end
+    return nothing
 end
 
 """
@@ -80,7 +136,7 @@ function IRStructure{T}() where {T}
     ir = IRStructure{T}(
         OrderedDiGraph{Int32}(), BasicSymbolic{T}[],
         IdDict{BasicSymbolic{T}, Int32}(), Dict{BasicSymbolic{T}, Vector{Int32}}(),
-        BitVector(), Int32[], BitSet(), IdDict{BasicSymbolic{T}, Int32}()
+        BitVector(), Int32[], BitSet()
     )
     # It's pretty easy to hit this
     sizehint!(ir, 100)
@@ -201,7 +257,7 @@ function dict_copy_depth_1_no_rehash(d)
 end
 
 function Base.copy(ir::IRStructure{T}) where {T}
-    return IRStructure{T}(
+    new_ir = IRStructure{T}(
         copy(ir.dependency_graph),
         copy(ir.symbols),
         copy(ir.definition),
@@ -209,8 +265,33 @@ function Base.copy(ir::IRStructure{T}) where {T}
         copy(ir.cached_mask),
         copy(ir.cached_idxs),
         copy(ir.non_canonical_idxs),
-        copy(ir.replaced),
     )
+    copy_ir_replacements!(new_ir, ir)
+    return new_ir
+end
+
+function Base.deepcopy_internal(ir::IRStructure, memo::IdDict)
+    new_ir = invoke(Base.deepcopy_internal, Tuple{Any, IdDict}, ir, memo)
+    HAS_ACTIVE_IR_REPLACEMENT_LOGS[] || return new_ir
+
+    snapshots = lock(IR_REPLACEMENT_LOCK) do
+        result = Pair{IRReplacementLog, IdDict}[]
+        for log in ACTIVE_IR_REPLACEMENT_LOGS
+            records = log.records::IRReplacementRecords
+            replacements = get(records, ir.symbols, nothing)
+            replacements === nothing || push!(result, log => copy(replacements))
+        end
+        result
+    end
+    for (log, replacements) in snapshots
+        # Use the same memo as the root copy to preserve the identity of replacement keys.
+        new_replacements = Base.deepcopy_internal(replacements, memo)
+        lock(IR_REPLACEMENT_LOCK) do
+            records = log.records
+            records === nothing || (records[new_ir.symbols] = new_replacements)
+        end
+    end
+    return new_ir
 end
 
 """
@@ -928,7 +1009,7 @@ function replace_node!(ir::IRStructure{T}, old::BasicSymbolic{T}, new::BasicSymb
     ir.symbols[idx] = new
     delete!(ir.definition, old)
     ir.definition[new] = idx
-    ir.replaced[old] = idx
+    record_ir_replacement!(ir, old, idx)
     weakdefs = ir.weak_definitions[old]
     filter!(!isequal(idx), weakdefs)
     isempty(weakdefs) && delete!(ir.weak_definitions, old)

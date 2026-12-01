@@ -6,6 +6,7 @@ using LabelledArrays
 using SparseArrays
 using ReverseDiff
 using LinearAlgebra
+using ScopedValues: ScopedThunk
 
 using SymbolicUtils: Const
 import SymbolicUtils: replace_node!
@@ -1532,6 +1533,91 @@ end
     end
     Code.apply_optimization_rule(ir, sin(a) + 2a, rule)
     @test (@elapsed Code.apply_optimization_rule(ir, shared, rule)) < 1
+end
+
+@testset "`apply_optimization_rule` scopes root replacements" begin
+    @syms a::Real
+    root = sin(a)
+    ir = IRStructure{SymReal}()
+    populate_ir!(ir, root)
+    any_match(ir, expr) = [SinMatch(1)]
+    keep(ir, expr, matches) = (ir, expr)
+    noop = OptimizationRule("Keep", any_match, keep, 1)
+
+    prepared = copy(ir)
+    replace_node!(prepared, root, cos(a))
+    use_prepared(ir, expr, matches) = (prepared, expr)
+    rule = OptimizationRule("PreparedIR", any_match, use_prepared, 1)
+    @test Code.apply_optimization_rule(ir, root, rule) === (prepared, root)
+
+    function nested_noop(ir, expr, matches)
+        new_ir, _ = replace_sin(ir, expr, matches)
+        return Code.apply_optimization_rule(new_ir, expr, noop)
+    end
+    rule = OptimizationRule("NestedNoop", detect_sin, nested_noop, 1)
+    @test isequal(last(Code.apply_optimization_rule(ir, root, rule)), cos(a))
+
+    inner = OptimizationRule("ReplaceSin", detect_sin, replace_sin, 1)
+    nested_edit(ir, expr, matches) = (first(Code.apply_optimization_rule(ir, expr, inner)), expr)
+    rule = OptimizationRule("NestedEdit", any_match, nested_edit, 1)
+    @test isequal(last(Code.apply_optimization_rule(ir, root, rule)), cos(a))
+
+    child_task(ir, expr, matches) = fetch(Threads.@spawn replace_sin(ir, expr, matches))
+    rule = OptimizationRule("ChildTask", detect_sin, child_task, 1)
+    @test isequal(last(Code.apply_optimization_rule(ir, root, rule)), cos(a))
+
+    requests = Channel{typeof(ir)}(1)
+    worker = @async copy(take!(requests))
+    function copy_in_worker(ir, expr, matches)
+        edited, _ = replace_sin(ir, expr, matches)
+        put!(requests, edited)
+        return fetch(worker), expr
+    end
+    rule = OptimizationRule("CopyInWorker", detect_sin, copy_in_worker, 1)
+    @test isequal(last(Code.apply_optimization_rule(ir, root, rule)), cos(a))
+
+    deepcopy_result(ir, expr, matches) = deepcopy(replace_sin(ir, expr, matches))
+    rule = OptimizationRule("DeepCopyResult", detect_sin, deepcopy_result, 1)
+    @test operation(last(Code.apply_optimization_rule(ir, root, rule))) === cos
+
+    work = Channel{ScopedThunk}(1)
+    editor = @async Base.invokelatest(take!(work))
+    function edit_in_worker(ir, expr, matches)
+        put!(work, ScopedThunk() do
+            fresh = IRStructure{SymReal}()
+            populate_ir!(fresh, expr)
+            edited, _ = Code.apply_optimization_rule(fresh, expr, inner)
+            return edited, expr
+        end)
+        return fetch(editor)
+    end
+    rule = OptimizationRule("EditInWorker", detect_sin, edit_in_worker, 1)
+    @test isequal(last(Code.apply_optimization_rule(ir, root, rule)), cos(a))
+
+    ready = Channel{Nothing}(1)
+    resume = Channel{Nothing}(1)
+    function wait_for_unrelated_edit(ir, expr, matches)
+        put!(ready, nothing)
+        take!(resume)
+        return ir, expr
+    end
+    rule = OptimizationRule("UnrelatedEdit", detect_sin, wait_for_unrelated_edit, 1)
+    edited = copy(ir)
+    result = @async Code.apply_optimization_rule(edited, root, rule)
+    take!(ready)
+    replace_node!(edited, root, cos(a))
+    populate_ir!(edited, root)
+    put!(resume, nothing)
+    @test last(fetch(result)) === root
+
+    function choose_live_root(ir, expr, matches)
+        new_ir, _ = replace_sin(ir, expr, matches)
+        idx = populate_ir!(new_ir, expr)
+        @test idx != only(matches).idx
+        return new_ir, Code.IRRoot(idx)
+    end
+    rule = OptimizationRule("ChooseLiveRoot", detect_sin, choose_live_root, 1)
+    @test last(Code.apply_optimization_rule(ir, root, rule)) === root
 end
 
 detect_let(expr::Code.Let, state) = map(SinMatch, eachindex(expr.pairs))
